@@ -3,6 +3,7 @@ import { OP, INSTR } from "../labels";
 import { uid, uBranchHash } from "../utils";
 import {
   cloneNode,
+  deepMagicPatch,
   resolveCallee,
   parseExpression,
   parseExpressionStatement
@@ -501,6 +502,334 @@ STAGE1.ContinueStatement = function(node, patcher) {
   node.magic = true;
 };
 
+// One DEBUG_VAR_DECLARE call: DECLARE(hash, "name").
+function varDeclareCall(patcher, hash, name) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_DECLARE")
+    },
+    arguments: [
+      parseExpression(hash),
+      {
+        magic: true,
+        type: "Literal",
+        value: name,
+        raw: `"${name}"`
+      }
+    ]
+  };
+}
+
+// One DEBUG_VAR_INIT call: INIT(ihash, DECLARE(...), value).
+function varInitCall(patcher, ihash, declareCall, value) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_INIT")
+    },
+    arguments: [
+      parseExpression(ihash),
+      declareCall,
+      value
+    ]
+  };
+}
+
+// One DECLARE+INIT pair per destructured for-of binding, as
+// ExpressionStatements to run at the top of each iteration. The
+// language already destructures the iteration value into the
+// bindings, so each INIT's value is just the bound identifier — no
+// temp, no member reads. Callers wrap these around the original
+// body in a fresh block (rather than unshifting them into it) so a
+// body block that redeclares a bound name (`{ let a = …; }`) does
+// not put the INIT read in that declaration's TDZ.
+function forOfDestructuringInits(patcher, ihash, declClone, bindings) {
+  let stmts = [];
+  for (let bi = 0; bi < bindings.length; ++bi) {
+    let binding = bindings[bi];
+    let bhash = uBranchHash();
+    patcher.nodes[bhash] = {
+      hash: bhash,
+      node: declClone
+    };
+    let declare = varDeclareCall(patcher, bhash, binding.name);
+    let value = {
+      magic: true,
+      type: "Identifier",
+      name: binding.name
+    };
+    stmts.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: varInitCall(patcher, ihash, declare, value)
+    });
+  }
+  return stmts;
+}
+
+// Collect the identifiers bound by a destructuring pattern. `base`
+// is the member steps from the destructured value to the value this
+// pattern destructures. Each entry is
+// { name, steps, fallback, fallbackAfter, rest, index }:
+// - steps: [{ key, computed }] member steps from the temp holding
+//   the whole init value (`{a: {b}}` gives b the steps [a, b]).
+// - fallback / fallbackAfter: an AssignmentPattern default — the
+//   value is `(base-so-far ?? fallback)` once `fallbackAfter` steps
+//   have been applied, then the remaining steps apply on top, so a
+//   nested default (`{a: {b} = {}}`) guards the right level instead
+//   of reading through undefined.
+// - rest: "array" (`...r` in an ArrayPattern, value `base.slice(i)`)
+//   or "object" (`...r` in an ObjectPattern, value a copy of `base`
+//   with the sibling keys deleted — see objectRestValue). An object
+//   rest binding also carries `excluded`, the sibling keys at its
+//   level as [{ key, computed }] (the key, not the bound name:
+//   `{a: b, ...r}` excludes `a`).
+function collectPatternBindings(pattern, base, out) {
+  if (pattern.type === "Identifier") {
+    out.push({ name: pattern.name, steps: base, fallback: null, fallbackAfter: -1, rest: null, index: 0 });
+    return;
+  }
+  if (pattern.type === "AssignmentPattern") {
+    let before = out.length;
+    collectPatternBindings(pattern.left, base, out);
+    for (let ii = before; ii < out.length; ++ii) {
+      out[ii].fallback = pattern.right;
+      out[ii].fallbackAfter = base.length;
+    }
+    return;
+  }
+  if (pattern.type === "ObjectPattern") {
+    for (let ii = 0; ii < pattern.properties.length; ++ii) {
+      let prop = pattern.properties[ii];
+      if (prop.type === "RestElement") {
+        if (prop.argument.type === "Identifier") {
+          // Sibling keys the rest value must exclude: every other
+          // property's key at this level.
+          let excluded = [];
+          for (let jj = 0; jj < pattern.properties.length; ++jj) {
+            let sibling = pattern.properties[jj];
+            if (sibling.type === "RestElement") continue;
+            let computed = !!sibling.computed || sibling.key.type !== "Identifier";
+            excluded.push({ key: sibling.key, computed: computed });
+          }
+          out.push({ name: prop.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "object", index: 0, excluded: excluded });
+        } else {
+          collectPatternBindings(prop.argument, base, out);
+        }
+        continue;
+      }
+      // A Literal key (`{"a-b": v}`) or a computed key needs a
+      // computed member access; a plain Identifier key is a dot read.
+      let computed = !!prop.computed || prop.key.type !== "Identifier";
+      collectPatternBindings(prop.value, base.concat([{ key: prop.key, computed: computed }]), out);
+    }
+    return;
+  }
+  if (pattern.type === "ArrayPattern") {
+    for (let ii = 0; ii < pattern.elements.length; ++ii) {
+      let el = pattern.elements[ii];
+      if (el === null) continue; // hole
+      if (el.type === "RestElement") {
+        if (el.argument.type === "Identifier") {
+          out.push({ name: el.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "array", index: ii });
+        } else {
+          collectPatternBindings(el.argument, base, out);
+        }
+        continue;
+      }
+      collectPatternBindings(el, base.concat([{
+        key: { magic: true, type: "Literal", value: ii },
+        computed: true
+      }]), out);
+    }
+    return;
+  }
+}
+
+// The value expression for one collected binding, read off the temp
+// identifier `tmp` holding the whole init value: `tmp` plus the
+// member steps, with any AssignmentPattern default applied at the
+// level it guards.
+function patternBaseValue(tmp, binding) {
+  let expr = {
+    magic: true,
+    type: "Identifier",
+    name: tmp
+  };
+  for (let ii = 0; ii < binding.steps.length; ++ii) {
+    let step = binding.steps[ii];
+    expr = {
+      magic: true,
+      type: "MemberExpression",
+      object: expr,
+      property: step.key,
+      computed: step.computed
+    };
+    if (binding.fallback !== null && binding.fallbackAfter === ii + 1) {
+      expr = {
+        magic: true,
+        type: "LogicalExpression",
+        operator: "??",
+        left: expr,
+        right: binding.fallback
+      };
+    }
+  }
+  if (binding.fallback !== null && binding.fallbackAfter === 0) {
+    expr = {
+      magic: true,
+      type: "LogicalExpression",
+      operator: "??",
+      left: expr,
+      right: binding.fallback
+    };
+  }
+  return expr;
+}
+
+// Value expression for an object-rest binding (`...rest`): a copy
+// of the destructured object with the sibling keys removed, built
+// as an IIFE over the base value so the source object is read once:
+// ((o) => { var r = {...o}; delete r.k; ...; return r; })(base).
+// Spread copies own enumerable string and symbol keys, like rest
+// itself; the keys are deleted off the fresh copy, so deleting
+// always succeeds. Two known gaps vs the real destructuring: a
+// computed sibling key is evaluated a second time by the `delete`
+// (the real destructuring evaluates it once), and a throwing getter
+// on an excluded key is read by the spread where the real
+// destructuring never reads it — both only matter for programs
+// whose keys or getters have side effects.
+function objectRestValue(tmp, binding) {
+  let base = patternBaseValue(tmp, binding);
+  let src = "$$irohRestSrc" + uid();
+  let dst = "$$irohRestDst" + uid();
+  let body = [{
+    magic: true,
+    type: "VariableDeclaration",
+    kind: "var",
+    declarations: [{
+      magic: true,
+      type: "VariableDeclarator",
+      id: {
+        magic: true,
+        type: "Identifier",
+        name: dst
+      },
+      init: {
+        magic: true,
+        type: "ObjectExpression",
+        properties: [{
+          magic: true,
+          type: "SpreadElement",
+          argument: {
+            magic: true,
+            type: "Identifier",
+            name: src
+          }
+        }]
+      }
+    }]
+  }];
+  let excluded = binding.excluded || [];
+  for (let ii = 0; ii < excluded.length; ++ii) {
+    // Clone the key out of the user AST and magic the whole clone:
+    // a raw Identifier key would be re-instrumented by later stages.
+    let key = cloneNode(excluded[ii].key);
+    deepMagicPatch(key);
+    body.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: {
+        magic: true,
+        type: "UnaryExpression",
+        operator: "delete",
+        prefix: true,
+        argument: {
+          magic: true,
+          type: "MemberExpression",
+          object: {
+            magic: true,
+            type: "Identifier",
+            name: dst
+          },
+          property: key,
+          computed: excluded[ii].computed
+        }
+      }
+    });
+  }
+  body.push({
+    magic: true,
+    type: "ReturnStatement",
+    argument: {
+      magic: true,
+      type: "Identifier",
+      name: dst
+    }
+  });
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "ArrowFunctionExpression",
+      id: null,
+      params: [{
+        magic: true,
+        type: "Identifier",
+        name: src
+      }],
+      body: {
+        magic: true,
+        type: "BlockStatement",
+        body: body
+      },
+      generator: false,
+      async: false,
+      expression: false
+    },
+    arguments: [base]
+  };
+}
+
+// The value expression for one collected binding. An object-rest
+// binding now gets one too (objectRestValue), so its DECLARE is
+// followed by a VAR_INIT like every other binding.
+function patternBindingValue(tmp, binding) {
+  if (binding.rest === "object") return objectRestValue(tmp, binding);
+  let expr = patternBaseValue(tmp, binding);
+  if (binding.rest === "array") {
+    expr = {
+      magic: true,
+      type: "CallExpression",
+      callee: {
+        magic: true,
+        type: "MemberExpression",
+        object: expr,
+        property: {
+          magic: true,
+          type: "Identifier",
+          name: "slice"
+        },
+        computed: false
+      },
+      arguments: [{
+        magic: true,
+        type: "Literal",
+        value: binding.index
+      }]
+    };
+  }
+  return expr;
+}
+
 STAGE1.VariableDeclaration = function(node, patcher) {
   if (node.magic) return;
   let ihash = uBranchHash();
@@ -523,6 +852,65 @@ STAGE1.VariableDeclaration = function(node, patcher) {
     if (decl.magic) continue;
     let init = decl.init;
     decl.magic = true;
+    // Destructuring declarations (`let {a} = {...}`, `const [x] = [...]`):
+    // decl.id is a pattern, not an Identifier, so decl.id.name is
+    // undefined and the old code emitted one VAR_DECLARE/VAR_INIT
+    // named "undefined" carrying the whole RHS as its value. Emit one
+    // pair per bound identifier instead, with the extracted value.
+    // The RHS is evaluated exactly once: it is passed as the argument
+    // of an arrow IIFE whose parameter holds it, and each binding's
+    // INIT reads its member off that parameter. The IIFE returns the
+    // parameter, so the declaration still destructures the RHS value.
+    // (A `for (let {a} of …)` declarator has no init to wrap, so it
+    // is handled separately in STAGE1.ForOfStatement; `let {} = x`
+    // binds nothing and is left unwrapped.)
+    if ((decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") && init !== null) {
+      let bindings = [];
+      collectPatternBindings(decl.id, [], bindings);
+      if (bindings.length === 0) continue;
+      let tmp = "$$irohDestr" + uid();
+      let seq = [];
+      for (let bi = 0; bi < bindings.length; ++bi) {
+        let binding = bindings[bi];
+        let bhash = uBranchHash();
+        patcher.nodes[bhash] = {
+          hash: bhash,
+          node: declClone
+        };
+        let declare = varDeclareCall(patcher, bhash, binding.name);
+        let value = patternBindingValue(tmp, binding);
+        seq.push(varInitCall(patcher, ihash, declare, value));
+      }
+      seq.push({
+        magic: true,
+        type: "Identifier",
+        name: tmp
+      });
+      decl.init = {
+        magic: true,
+        type: "CallExpression",
+        callee: {
+          magic: true,
+          type: "ArrowFunctionExpression",
+          id: null,
+          params: [{
+            magic: true,
+            type: "Identifier",
+            name: tmp
+          }],
+          body: {
+            magic: true,
+            type: "SequenceExpression",
+            expressions: seq
+          },
+          generator: false,
+          async: false,
+          expression: true
+        },
+        arguments: [init]
+      };
+      continue;
+    }
     let dhash = uBranchHash();
     // create node link
     patcher.nodes[dhash] = {
@@ -968,12 +1356,54 @@ STAGE1.ForInStatement = function(node, patcher) {
 };
 
 STAGE1.ForOfStatement = function(node, patcher) {
+  // Destructured for-of bindings (`for (let {a} of …)`): the loop
+  // head is marked magic below and never reaches
+  // VariableDeclaration, so without this no VAR_DECLARE fires at
+  // all — not even the Fix C path, which needs an init to wrap.
+  // Collect the bindings first (before the head is marked magic, so
+  // the node links are clean) and emit one DECLARE+INIT per binding
+  // per iteration around the body, below.
+  let left = node.left;
+  let bindings = null;
+  let ihash = 0;
+  let declClone = null;
+  if (left && left.type === "VariableDeclaration" && left.declarations.length === 1) {
+    let decl = left.declarations[0];
+    if (decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") {
+      let found = [];
+      collectPatternBindings(decl.id, [], found);
+      if (found.length > 0) {
+        bindings = found;
+        ihash = uBranchHash();
+        declClone = cloneNode(decl);
+        patcher.nodes[ihash] = {
+          hash: ihash,
+          node: cloneNode(left)
+        };
+      }
+    }
+  }
   node.left.magic = true;
   patcher.pushScope(node);
   patcher.walk(node.left, patcher, patcher.stage);
   patcher.walk(node.right, patcher, patcher.stage);
   patcher.walk(node.body, patcher, patcher.stage);
   patcher.popScope();
+  if (bindings !== null) {
+    // A bare function declaration as the loop body cannot be wrapped
+    // in a block without changing its scoping (Annex B), so that
+    // corner keeps the old behaviour — no VAR events — instead of
+    // silently changing what the program means.
+    if (node.body.type !== "FunctionDeclaration") {
+      let stmts = forOfDestructuringInits(patcher, ihash, declClone, bindings);
+      stmts.push(node.body);
+      node.body = {
+        magic: true,
+        type: "BlockStatement",
+        body: stmts
+      };
+    }
+  }
 };
 
 STAGE1.WhileStatement = function(node, patcher) {
