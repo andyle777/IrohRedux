@@ -1983,10 +1983,19 @@ function translateFromJS(iroh, code, to, options) {
   } else {
   // The evidence trace must not leak the program's
   // output: translate() is a pure function, so the tracer's output
-  // is silenced for the duration. Note the program's console.log
+  // is silenced for the duration. Note the program's console output
   // runs natively (the instrumenter does not rewrite it — Iroh.log
-  // is only the fixtures' explicit print), so the global
-  // console.log is swapped, not just Iroh.log.
+  // is only the fixtures' explicit print), so the global console
+  // methods are swapped, not just Iroh.log. Every stdout-writing
+  // console method is silenced, not just log: console.dirxml
+  // writes straight to the stdout stream (it does not route
+  // through console.log the way table / timeEnd / count do), and
+  // process.stdout.write bypasses console entirely, so both leaked
+  // non-JSON lines into stdout ahead of the translation line
+  // (round 3.1, item 1). The rest are silenced explicitly too, so
+  // the silence does not depend on Node's internal this.log
+  // routing. console.warn / console.error / console.assert /
+  // console.trace already write to stderr, so they are left alone.
   // process.exit is stubbed too, for the same reason: a translated
   // BASIC program ends with process.exit(0) (its END), and the
   // evidence trace runs the program in-process — without the stub,
@@ -1998,10 +2007,21 @@ function translateFromJS(iroh, code, to, options) {
   // there is no process to stub, and a process.exit in the traced
   // code falls through to the evidence-unavailable path.)
   let originalLog = iroh.log;
-  let originalConsoleLog = typeof console !== "undefined" ? console.log : null;
+  let stdoutConsoleMethods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+  let originalConsoleMethods = {};
+  if (typeof console !== "undefined") {
+    for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+      let m = stdoutConsoleMethods[ii];
+      if (typeof console[m] === "function") {
+        originalConsoleMethods[m] = console[m];
+        console[m] = function() {};
+      }
+    }
+  }
+  let originalStdoutWrite = (typeof process !== "undefined" && process && process.stdout && typeof process.stdout.write === "function") ? process.stdout.write : null;
   let originalExit = (typeof process !== "undefined" && process && typeof process.exit === "function") ? process.exit : null;
   iroh.log = function() {};
-  if (originalConsoleLog) console.log = function() {};
+  if (originalStdoutWrite) process.stdout.write = function() { return true; };
   if (originalExit) {
     process.exit = function(code) {
       let err = new Error("__iroh_end");
@@ -2022,7 +2042,13 @@ function translateFromJS(iroh, code, to, options) {
     }
   } finally {
     iroh.log = originalLog;
-    if (originalConsoleLog) console.log = originalConsoleLog;
+    if (typeof console !== "undefined") {
+      for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+        let m = stdoutConsoleMethods[ii];
+        if (originalConsoleMethods[m]) console[m] = originalConsoleMethods[m];
+      }
+    }
+    if (originalStdoutWrite) process.stdout.write = originalStdoutWrite;
     if (originalExit) process.exit = originalExit;
   }
   }

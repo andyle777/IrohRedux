@@ -32,7 +32,7 @@
 //     because `#m` cannot be named outside the class body.
 //
 // How the apply works: the decorator invocation reuses the existing
-// DEBUG_FUNCTION_CALL link (`$$STx1.$N(hash, null, dec, null,
+// DEBUG_FUNCTION_CALL link (`$$STx<n>.$N(hash, null, dec, null,
 // [value, context])`), so the call fires a normal FUNCTION_CALL
 // before/after pair for the decorator, with the right frame and
 // try/catch behaviour, and no new instruction type is needed. The
@@ -78,7 +78,7 @@ function lit(value) {
   return { type: "Literal", value: value };
 }
 
-// A magic call to a stage debug link: $$STx1.$N(...args).
+// A magic call to a stage debug link: $$STx<n>.$N(...args).
 function linkCall(patcher, linkName, args) {
   return magic({
     type: "CallExpression",

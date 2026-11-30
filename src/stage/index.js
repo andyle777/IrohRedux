@@ -6,7 +6,7 @@ import {
   CLEAN_DEBUG_INJECTION
 } from "../cfg";
 
-import { uid, resetPatchCounters } from "../utils";
+import { resetPatchCounters } from "../utils";
 import {
   parse,
   generate,
@@ -26,6 +26,20 @@ import RuntimeListener from "./listener";
 
 import * as _debug from "./debug";
 
+// Stage-key sequence: never reset. The key is both the generated
+// script's stage variable (`const $$STx<n> = Iroh.stages["$$STx<n>"]`,
+// see src/patches/stage1.js) and the key under which the Stage
+// registers in Iroh.stages (src/index.js), so two live Stages must
+// never share one. uid() cannot serve: resetPatchCounters() restores
+// it per patch run, for byte-stable event hashes, so every Stage got
+// `$$STx1` — and the second of two concurrent traceModule() calls
+// overwrote the first in Iroh.stages, so both modules dispatched to
+// the second stage (first trace: 0 events, second: both traces'
+// events). This counter is separate and monotonic, mirroring
+// tracedModuleSeq in src/setup.js. It lives here, not in utils.js,
+// so it is not extended onto the Iroh prototype.
+let stageKeySeq = 1;
+
 export default class Stage {
   constructor(input, opt = {}) {
     // validate
@@ -34,7 +48,7 @@ export default class Stage {
     }
     this.input = input;
     // unique session key
-    this.key = `$$STx${uid()}`;
+    this.key = `$$STx${stageKeySeq++}`;
     this.links = {};
     this.nodes = null;
     this.symbols = null;

@@ -470,6 +470,38 @@ test("directModule runs top-level await and skip", async () => {
   assert.equal(out.directives[0].appliedVia, "call");
 });
 
+test("directModule() gives concurrent same-shaped runs their own events", async () => {
+  // Same Stage-key collision as traceModule() (self-scan round 3):
+  // directModule() shares importTracedModule(), so two concurrent
+  // directed module runs used to dispatch both modules to the second
+  // Stage — the first record came back with 0 events. The fix is the
+  // same unique-per-Stage key; this test pins the directModule half.
+  let codeA = `export const a = 1;\nexport const b = a + 1;`;
+  let codeB = `export const c = 1;\nexport const d = c + 1;`;
+  let seqA = await Iroh.directModule(codeA, null);
+  let seqB = await Iroh.directModule(codeB, null);
+  assert.ok(seqA.events.length > 0, "sequential direct A produced no events");
+  assert.ok(seqB.events.length > 0, "sequential direct B produced no events");
+  let [a, b] = await Promise.all([
+    Iroh.directModule(codeA, null),
+    Iroh.directModule(codeB, null),
+  ]);
+  assert.equal(a.result.a, 1);
+  assert.equal(a.result.b, 2);
+  assert.equal(b.result.c, 1);
+  assert.equal(b.result.d, 2);
+  assert.deepEqual(
+    a.events.map((e) => e.event),
+    seqA.events.map((e) => e.event),
+    "concurrent direct A got the other run's events (or none)"
+  );
+  assert.deepEqual(
+    b.events.map((e) => e.event),
+    seqB.events.map((e) => e.event),
+    "concurrent direct B got the other run's events (or none)"
+  );
+});
+
 test("onFinding fires with live findings without being the director", () => {
   let seen = [];
   let out = Iroh.direct(

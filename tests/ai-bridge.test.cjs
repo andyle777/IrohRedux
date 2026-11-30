@@ -48,3 +48,34 @@ test("MCP legacy handshake, listing, denial, and trusted trace",()=>{
 test("one-shot JSON rejects oversized input",()=>{
  const p=spawnSync(process.execPath,["integrations/bridge.cjs"],{cwd:root,input:"x".repeat(262145),encoding:"utf8",timeout:10000,maxBuffer:1024*1024});assert.equal(p.status,1);assert.equal(JSON.parse(p.stdout).status,"INVALID_REQUEST");
 });
+test("missing dist is ENGINE_ERROR on both entry points, not INVALID_REQUEST on one",async()=>{
+ // Self-scan round 3, gap 10b: dispatch built its provenance with
+ // fs.readFileSync(dist/iroh-node.js) BEFORE the try block, so a
+ // missing dist threw out of dispatch. bridge.cjs main() mapped
+ // the throw to INVALID_REQUEST while mcp-stdio.cjs mapped it to
+ // ENGINE_ERROR. The read is now inside the try, so dispatch
+ // itself returns ENGINE_ERROR on both paths. The fixture is a
+ // temp copy of integrations/ + lib/ + package.json WITHOUT dist/
+ // — renaming the real dist would race parallel test files that
+ // spawn the CLI.
+ const fs=require("node:fs");const os=require("node:os");
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"iroh-bridge-nodist-"));
+ try{
+  fs.cpSync(path.join(root,"integrations"),path.join(dir,"integrations"),{recursive:true});
+  fs.cpSync(path.join(root,"lib"),path.join(dir,"lib"),{recursive:true});
+  fs.copyFileSync(path.join(root,"package.json"),path.join(dir,"package.json"));
+  assert.ok(!fs.existsSync(path.join(dir,"dist","iroh-node.js")),"fixture must have no dist");
+  const nodist=require(path.join(dir,"integrations","bridge.cjs"));
+  const caps=await nodist.dispatch("iroh_capabilities",{});
+  assert.equal(caps.status,"ENGINE_ERROR",JSON.stringify(caps));
+  const run=await nodist.dispatch("iroh_run",request,{trusted:true});
+  assert.equal(run.status,"ENGINE_ERROR",JSON.stringify(run));
+  const b=spawnSync(process.execPath,[path.join(dir,"integrations","bridge.cjs"),"--trusted-code"],{input:JSON.stringify({name:"iroh_run",arguments:request}),encoding:"utf8",timeout:15000});
+  assert.equal(JSON.parse(b.stdout).status,"ENGINE_ERROR",b.stdout);
+  const msgs=[{id:1,method:"initialize",params:{protocolVersion:"2025-11-25",capabilities:{},clientInfo:{name:"test",version:"1"}}},{method:"notifications/initialized"},{id:2,method:"tools/call",params:{name:"iroh_run",arguments:request}}].map(m=>JSON.stringify({jsonrpc:"2.0",...m})).join("\n")+"\n";
+  const m=spawnSync(process.execPath,[path.join(dir,"integrations","mcp-stdio.cjs"),"--trusted-code"],{input:msgs,encoding:"utf8",timeout:15000});
+  const out=m.stdout.trim().split("\n").map(JSON.parse);
+  const call=out.find(o=>o.id===2);
+  assert.equal(JSON.parse(call.result.content[0].text).status,"ENGINE_ERROR",m.stdout);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
