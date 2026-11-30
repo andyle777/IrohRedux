@@ -122,7 +122,18 @@ STAGE3.CatchClause = function(node, patcher) {
 STAGE3.FinalClause = function(node, patcher) {
   if (node.magic) return;
   patcher.pushScope(node);
-  patcher.walk(node, patcher, patcher.stage);
+  // No walk here: the finalizer was already walked as part of the
+  // enclosing try — STAGE3.BlockStatement calls patcher.walk(child)
+  // on the whole try before calling FinalClause, and acorn-walk's
+  // base TryStatement visitor descends into the finalizer, so its
+  // inner try/switch/catch statements are already instrumented.
+  // Walking it again spliced a second ENTER/LEAVE pair around every
+  // inner try/switch and a second pair into every inner catch
+  // (a try/catch in finally gave TRY_ENTER 3 instead of 2 and
+  // CATCH_ENTER 2 instead of 1; a lone switch in finally gave
+  // SWITCH_ENTER 2 instead of 1). FinalClause is only ever called
+  // from that BlockStatement path, so dropping the walk loses no
+  // instrumentation.
 
   let hash = uBranchHash();
   // create node link
