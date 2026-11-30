@@ -159,7 +159,7 @@ function createTraceRun(iroh, code, options) {
 }
 
 // Compile a Stage's generated script into a runnable function. The
-// generated script starts with `const $$STx1 = Iroh.stages[...]` —
+// generated script starts with `const $$STx<n> = Iroh.stages[...]` —
 // it needs an `Iroh` binding in scope that is this instance. eval()
 // inside the library has no such binding (the class is named Iroh,
 // the instance is not), so run the script through a fresh Function
@@ -408,13 +408,13 @@ let irohStagesHadPrevious = false;
 let irohStagesPrevious = void 0;
 
 // Temp-file sequence for traceModule()/directModule(): never reset.
-// Stage keys repeat across traces in one process (resetPatchCounters
-// restores the uid counter per patch, for byte-stable hashes), so a
-// temp filename built from the stage key alone repeats too — and
-// Node's ESM loader caches modules by URL, so a repeat returns the
-// FIRST trace's module without executing the new code (a later trace
-// of the same file then "succeeds" with 0 events). The sequence keeps
-// every temp file URL unique while the stage key stays deterministic.
+// Stage keys are unique per Stage (a never-reset sequence in
+// src/stage/index.js), so the temp filename would be unique on the
+// key alone — but the sequence stays as belt-and-braces: Node's ESM
+// loader caches modules by URL, so a repeat URL returns the FIRST
+// trace's module without executing the new code (a later trace of
+// the same file then "succeeds" with 0 events). The sequence keeps
+// every temp file URL unique even if the key scheme ever changes.
 let tracedModuleSeq = 0;
 
 // traceModule import-specifier rewriting (1.1.1): Node's ESM loader
@@ -435,22 +435,35 @@ let tracedModuleSeq = 0;
 // a new failure mode.
 
 // Resolve a relative import specifier against the real filesystem:
-// "./foo" -> ./foo.js if that file exists, else ./foo/index.js.
-// Already-suffixed specifiers resolve as-is. Returns the absolute
-// path, or null when nothing on disk matches.
+// "./foo" -> ./foo.js if that file exists, else ./foo.mjs, ./foo.cjs,
+// ./foo.json, ./foo/index.js, ./foo/index.mjs, ./foo/index.cjs,
+// ./foo/index.json, in that order. Already-suffixed specifiers
+// resolve as-is. Returns the absolute path, or null when nothing on
+// disk matches. The order follows Node's ESM resolution closely
+// enough to keep precedence for the existing .js cases: the exact
+// path first, then the file extensions in Node's lookup order
+// (.js before .mjs/.cjs/.json), then the directory index forms in
+// the same extension order. A .cjs target loads as CJS through the
+// mirror (mirrored .js files with module syntax are renamed .mjs;
+// .cjs files are copied verbatim and keep loading as CJS).
 function resolveRelativeTarget(fs, path, baseDir, spec) {
   let candidate = path.resolve(baseDir, spec);
   try {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-  } catch (e) { /* fall through to the .js / index.js tries */ }
-  let withJs = candidate + ".js";
-  try {
-    if (fs.existsSync(withJs) && fs.statSync(withJs).isFile()) return withJs;
-  } catch (e) { /* fall through */ }
-  let indexJs = path.join(candidate, "index.js");
-  try {
-    if (fs.existsSync(indexJs) && fs.statSync(indexJs).isFile()) return indexJs;
-  } catch (e) { /* fall through */ }
+  } catch (e) { /* fall through to the extension tries */ }
+  let suffixes = [".js", ".mjs", ".cjs", ".json"];
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let withExt = candidate + suffixes[ii];
+    try {
+      if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) return withExt;
+    } catch (e) { /* fall through */ }
+  }
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let indexFile = path.join(candidate, "index" + suffixes[ii]);
+    try {
+      if (fs.existsSync(indexFile) && fs.statSync(indexFile).isFile()) return indexFile;
+    } catch (e) { /* fall through */ }
+  }
   return null;
 }
 
@@ -551,7 +564,7 @@ function mirroredPath(ctx, resolved) {
 
 // Is `node` the DEBUG-literal wrapper the patcher puts around a
 // dynamic import's specifier in generated code —
-// `import($$STx1.$30(10, "./dyn"))`? The wrapper is always a call
+// `import($$STx<n>.$30(10, "./dyn"))`? The wrapper is always a call
 // `<stage>.$<n>(<id>, <literal>)`: a member call with a numeric id
 // first and the literal second. Returns the inner string literal, or
 // null. The match is on the shape, not on which DEBUG number it is,
@@ -1062,7 +1075,7 @@ function importTracedModule(iroh, run, options) {
 // How it runs: the instrumented code is written to a temp `.mjs` file
 // and dynamic-imported — Node 24's vm.SourceTextModule still needs
 // --experimental-vm-modules, so it is not used. The generated script's
-// header (`const $$STx1 = Iroh.stages[...]`) cannot name an `Iroh`
+// header (`const $$STx<n> = Iroh.stages[...]`) cannot name an `Iroh`
 // binding in a module, so it is rewritten to a `globalThis.__irohStages`
 // registry holding the same `Iroh.stages` object the _Stage wrapper
 // registers into — instance identity is exact in both the CJS and ESM
