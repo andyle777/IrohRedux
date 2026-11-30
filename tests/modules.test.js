@@ -134,6 +134,43 @@ test("traceModule() handles concurrent traces", async () => {
   assert.equal("__irohStages" in globalThis, false);
 });
 
+test("traceModule() gives concurrent same-shaped traces their own events", async () => {
+  // Self-scan round 3: every Stage got key $$STx1 (uid() is reset per
+  // patch run, for byte-stable event hashes), so the second of two
+  // concurrent traceModule() calls overwrote the first in Iroh.stages
+  // and both modules dispatched to the second stage — the first trace
+  // recorded 0 events, the second both traces' events. Stage keys are
+  // unique per Stage now. The sequential runs double as the warmup and
+  // as the expected event sequences; comparing the full event-type
+  // sequence (not just a length) keeps the test from passing
+  // vacuously.
+  let codeA = `export const a = 1;\nexport const b = a + 1;`;
+  let codeB = `export const c = 1;\nexport const d = c + 1;`;
+  let seqA = await Iroh.traceModule(codeA);
+  let seqB = await Iroh.traceModule(codeB);
+  assert.ok(seqA.events.length > 0, "sequential trace A produced no events");
+  assert.ok(seqB.events.length > 0, "sequential trace B produced no events");
+  let [a, b] = await Promise.all([
+    Iroh.traceModule(codeA),
+    Iroh.traceModule(codeB),
+  ]);
+  assert.equal(a.result.a, 1);
+  assert.equal(a.result.b, 2);
+  assert.equal(b.result.c, 1);
+  assert.equal(b.result.d, 2);
+  assert.deepEqual(
+    a.events.map((e) => e.event),
+    seqA.events.map((e) => e.event),
+    "concurrent trace A got the other trace's events (or none)"
+  );
+  assert.deepEqual(
+    b.events.map((e) => e.event),
+    seqB.events.map((e) => e.event),
+    "concurrent trace B got the other trace's events (or none)"
+  );
+  assert.equal("__irohStages" in globalThis, false);
+});
+
 test("traceModule() traces a decorated exported class", async () => {
   let { result } = await Iroh.traceModule(
     `function tag(cls, ctx) { cls.tagged = true; return cls; }\n@tag export class Foo {}\nexport const tagged = Foo.tagged;`,
@@ -338,4 +375,66 @@ test("traceModule() mirror emits no typeless-package warning and traces mixed CJ
   assert.equal(v.pv, "1.0.0");
   let typeless = warnings.filter((w) => w.code === "MODULE_TYPELESS_PACKAGE_JSON");
   assert.deepEqual(typeless, []);
+});
+
+// Self-scan round 3, Bug 8: resolveRelativeTarget() tried only the
+// exact path, +.js and /index.js, so extensionless imports resolving
+// to .mjs / .json / .cjs / index.* targets threw
+// `Cannot find module` at link time, even though the rewrite's job
+// is to accept what bundlers accept. Each test below fails on the
+// old dist and passes on the fixed one.
+
+test("traceModule() resolves extensionless imports to .mjs and .json", async () => {
+  let { result } = await withModuleDir(
+    {
+      "foo.mjs": "export const foo = 5;\n",
+      "data.json": JSON.stringify({ n: 9 }),
+    },
+    (dir) => Iroh.traceModule(
+      `import { foo } from "./foo";\nimport data from "./data";\nexport const v = foo + data.n;`,
+      { filename: path.join(dir, "main.mjs") }
+    )
+  );
+  assert.equal(result.v, 14);
+});
+
+test("traceModule() resolves extensionless imports to .cjs", async () => {
+  let { result } = await withModuleDir(
+    { "helper.cjs": "module.exports = { add: (a, b) => a + b };\n" },
+    (dir) => Iroh.traceModule(
+      `import helper from "./helper";\nexport const v = helper.add(20, 22);`,
+      { filename: path.join(dir, "main.mjs") }
+    )
+  );
+  assert.equal(result.v, 42);
+});
+
+test("traceModule() resolves extensionless directory imports to index.mjs and index.json", async () => {
+  let { result } = await withModuleDir(
+    {
+      "sub/index.mjs": "export const v = 7;\n",
+      "cfg/index.json": JSON.stringify({ n: 5 }),
+    },
+    (dir) => Iroh.traceModule(
+      `import { v } from "./sub";\nimport cfg from "./cfg";\nexport const w = v + cfg.n;`,
+      { filename: path.join(dir, "main.mjs") }
+    )
+  );
+  assert.equal(result.w, 12);
+});
+
+test("traceModule() still prefers .js over .mjs for extensionless imports", async () => {
+  // Precedence guard: the wider extension list must not change what
+  // an existing .js resolution finds.
+  let { result } = await withModuleDir(
+    {
+      "helper.js": "export const which = 'js';\n",
+      "helper.mjs": "export const which = 'mjs';\n",
+    },
+    (dir) => Iroh.traceModule(
+      `import { which } from "./helper";\nexport const v = which;`,
+      { filename: path.join(dir, "main.mjs") }
+    )
+  );
+  assert.equal(result.v, "js");
 });
