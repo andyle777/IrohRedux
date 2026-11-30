@@ -29,7 +29,19 @@ async function dispatch(name, args, {trusted = false} = {}) {
   if (!object(args)) return fail("INVALID_REQUEST","arguments must be an object");
   if (name === "iroh_capabilities") {
     if (Object.keys(args).length) return fail("INVALID_REQUEST","capabilities takes no arguments");
-    return {format:contract.format,status:"OK",executionEnabled:trusted,engine:{version:pkg.version,distSha256:digest(fs.readFileSync(path.join(__dirname,"../dist/iroh-node.js")))},capabilities:capabilities()};
+    // The dist read used to throw here, before any try block:
+    // bridge.cjs main() maps a dispatch throw to INVALID_REQUEST
+    // while mcp-stdio.cjs maps it to ENGINE_ERROR, so the same
+    // missing dist was reported two different ways. Report it as
+    // an engine failure from dispatch itself, the same category
+    // both entry points surface.
+    let distSha256;
+    try {
+      distSha256 = digest(fs.readFileSync(path.join(__dirname,"../dist/iroh-node.js")));
+    } catch (e) {
+      return fail("ENGINE_ERROR","local engine dist is missing or unreadable: " + e.message);
+    }
+    return {format:contract.format,status:"OK",executionEnabled:trusted,engine:{version:pkg.version,distSha256},capabilities:capabilities()};
   }
   if (name !== "iroh_run") return fail("INVALID_REQUEST","unknown tool");
   if (!trusted) return fail("EXECUTION_DISABLED","Operator must explicitly enable trusted-code execution on the local host.");
@@ -40,15 +52,22 @@ async function dispatch(name, args, {trusted = false} = {}) {
   if (operation === "translate" ? !schema.target.enum.includes(target) : target !== undefined) return fail("INVALID_REQUEST","target is required only for translation");
   const caps = capabilities().legs;
   if (!caps.some(x => x.leg === language && x.available)) return fail("UNAVAILABLE","requested language toolchain is not present");
-  const provenance = {engineVersion:pkg.version,sourceSha256:digest(code),distSha256:digest(fs.readFileSync(path.join(__dirname,"../dist/iroh-node.js"))),operation,language,...(target ? {target}: {})};
+  // The provenance dist read used to sit here, before the try
+  // block below: a missing dist threw out of dispatch, and
+  // bridge.cjs main() reported the throw as INVALID_REQUEST while
+  // mcp-stdio.cjs reported it as ENGINE_ERROR. Build the
+  // provenance inside the try so a missing dist is an
+  // ENGINE_ERROR from dispatch itself on both entry points.
+  let provenance;
   try {
+    provenance = {engineVersion:pkg.version,sourceSha256:digest(code),distSha256:digest(fs.readFileSync(path.join(__dirname,"../dist/iroh-node.js"))),operation,language,...(target ? {target}: {})};
     const out = await runLeg({operation,language,code,from:language,to:target,events:"ALL",timeoutMs:30000});
     const payload = {format:contract.format,status:out.error ? "ENGINE_ERROR":"OK",provenance,result:out};
     if (!out.error && operation !== "trace" && !out[operation === "analyze" ? "analysis" : operation === "translate" ? "translation" : "scan"]) return fail("ENGINE_ERROR","expected engine result missing",{provenance});
     if (Buffer.byteLength(JSON.stringify(payload),"utf8") > MAX_OUTPUT) return fail("OUTPUT_LIMIT","Execution completed but result exceeds the bridge output budget; no partial result supplied.",{provenance});
     return payload;
   } catch {
-    return fail("ENGINE_ERROR","local engine could not complete the request",{provenance});
+    return fail("ENGINE_ERROR","local engine could not complete the request",provenance ? {provenance} : {});
   }
 }
 async function readOne(stream) {
