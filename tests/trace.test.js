@@ -226,3 +226,224 @@ test("trace() handles optional catch binding (catch without a parameter)", () =>
   assert.equal(result, true);
   assert.ok(events.length > 0);
 });
+
+test("trace() instruments try/catch inside finally exactly once", () => {
+  // Self-scan round 3: STAGE3.FinalClause re-walked the finalizer
+  // after BlockStatement had already walked the whole try, so an
+  // inner try/catch got a second ENTER/LEAVE pair — TRY_ENTER 3
+  // instead of 2, CATCH_ENTER 2 instead of 1.
+  function counts(code) {
+    let { events } = Iroh.trace(code);
+    return {
+      tryEnter: events.filter((e) => e.event === "TRY_ENTER").length,
+      catchEnter: events.filter((e) => e.event === "CATCH_ENTER").length,
+    };
+  }
+  assert.deepEqual(
+    counts(`try { throw new Error("x"); } catch (e) { }`),
+    { tryEnter: 1, catchEnter: 1 }
+  );
+  assert.deepEqual(
+    counts(`try {} catch (e) {} finally { try { throw new Error("inner"); } catch (e2) {} }`),
+    { tryEnter: 2, catchEnter: 1 }
+  );
+  // Nested finally-in-finally: one ENTER per try, one per catch fired.
+  assert.deepEqual(
+    counts(`try {} catch (e) {} finally { try {} catch (e2) {} finally { try { throw new Error("deep"); } catch (e3) {} } }`),
+    { tryEnter: 3, catchEnter: 1 }
+  );
+});
+
+test("trace() instruments a switch inside finally exactly once", () => {
+  // Same double-walk as the try/catch case: a lone switch in a
+  // finalizer used to fire SWITCH_ENTER twice.
+  function switchCount(code) {
+    let { events } = Iroh.trace(code);
+    return events.filter((e) => e.event === "SWITCH_ENTER").length;
+  }
+  assert.equal(switchCount(`let s = 1; switch (s) { case 1: break; }`), 1);
+  assert.equal(
+    switchCount(`let s = 1; try {} catch (e) {} finally { switch (s) { case 1: break; } }`),
+    1
+  );
+});
+// Self-scan round 3, Bug 5: safeValue() read `.then` unguarded and
+// called Object.keys() outside the per-key try, so a traced program
+// that merely passed along an object with a throwing `then` getter —
+// or a Proxy whose ownKeys trap throws — aborted the whole trace
+// with the user object's error, even though the program never read
+// `.then` or enumerated the object. Both tests fail on the old dist
+// (throwing "getter boom" / "keys boom") and pass on the fixed one
+// (the trace completes and the argument serializes as
+// "[Unserializable]").
+
+test("trace() survives an argument whose then getter throws", () => {
+  let { events, result } = Iroh.trace(
+    `function f(o) { return 1; }\n` +
+    `let bad = { get then() { throw new Error("getter boom"); } };\n` +
+    `f(bad);`,
+    { events: ["CALL"] }
+  );
+  assert.equal(result, 1);
+  assert.ok(events.length > 0);
+  let call = events.find((e) => e.event === "FUNCTION_CALL");
+  assert.deepEqual(call.arguments, ["[Unserializable]"]);
+});
+
+test("trace() survives an argument Proxy whose ownKeys trap throws", () => {
+  let { events, result } = Iroh.trace(
+    `function f(o) { return 2; }\n` +
+    `let p = new Proxy({}, { ownKeys() { throw new Error("keys boom"); } });\n` +
+    `f(p);`,
+    { events: ["CALL"] }
+  );
+  assert.equal(result, 2);
+  assert.ok(events.length > 0);
+  let call = events.find((e) => e.event === "FUNCTION_CALL");
+  assert.deepEqual(call.arguments, ["[Unserializable]"]);
+});
+
+// Self-scan round 3, Bug 7: STAGE1.VariableDeclaration read
+// `decl.id.name` with no handling for ObjectPattern/ArrayPattern
+// ids, so `let {a} = {a: 42}; const [x] = [7];` emitted two
+// VAR_DECLARE/VAR_INIT events named "undefined" (carrying the whole
+// RHS as the value) and the real bindings never appeared. The
+// program result was correct (49) — event fidelity only. Fails on
+// the old dist (names ["undefined", "undefined"]) and passes on the
+// fixed one (names a and x, values 42 and 7).
+
+test("trace() reports destructuring bindings by name, not 'undefined'", () => {
+  let { events, result } = Iroh.trace(
+    `let {a} = {a: 42}; const [x] = [7]; a + x;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, 49);
+  let declares = events.filter((e) => e.event === "VAR_DECLARE").map((e) => e.name);
+  assert.deepEqual(declares, ["a", "x"]);
+  let inits = events.filter((e) => e.event === "VAR_INIT");
+  assert.deepEqual(inits.map((e) => e.name), ["a", "x"]);
+  assert.deepEqual(inits.map((e) => e.value), [42, 7]);
+});
+
+test("trace() reports renamed, defaulted and nested destructuring bindings", () => {
+  let { events, result } = Iroh.trace(
+    `let {a: b = 5, c} = {c: 3};\n` +
+    `let {d: {e}} = {d: {e: 9}};\n` +
+    `let [p, , q = 8, ...r] = [1, 2];\n` +
+    `b + c + e + p + q + r.length;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, 8 + 9 + 1 + 8 + 0);
+  let inits = events.filter((e) => e.event === "VAR_INIT");
+  assert.deepEqual(inits.map((e) => e.name), ["b", "c", "e", "p", "q", "r"]);
+  assert.deepEqual(inits.map((e) => e.value), [5, 3, 9, 1, 8, []]);
+  assert.ok(events.every((e) => e.name !== "undefined"));
+});
+
+test("trace() evaluates a destructuring init exactly once", () => {
+  let { events, result } = Iroh.trace(
+    `let n = 0;\n` +
+    `function mk() { n++; return {a: n, b: n}; }\n` +
+    `let {a} = mk();\n` +
+    `let {b} = mk();\n` +
+    `a * 10 + b + n;`,
+    { events: ["VAR"] }
+  );
+  // One mk() call per declaration: n ends at 2, a is 1, b is 2.
+  assert.equal(result, 14);
+  let inits = events.filter((e) => e.event === "VAR_INIT");
+  assert.deepEqual(inits.map((e) => e.value), [0, 1, 2]);
+});
+
+// Self-scan round 3.1, item 4a: `for (let {a} of …)` emitted no
+// VAR_DECLARE at all — STAGE1.ForOfStatement marks the loop head
+// magic and walks on, so the destructuring declaration never reaches
+// the Fix C path in VariableDeclaration (and there is no "undefined"
+// either, because no DECLARE fires). The loop still runs correctly
+// (result 10) — event fidelity only. Fails on the old dist (no VAR
+// events for a/x/y) and passes on the fixed one (one DECLARE+INIT
+// per binding per iteration, with the iteration's values).
+
+test("trace() reports destructured for-of bindings per iteration", () => {
+  let { events, result } = Iroh.trace(
+    `let total = 0;\n` +
+    `for (let {a} of [{a: 1}, {a: 2}]) { total += a; }\n` +
+    `for (let [x, y] of [[3, 4]]) { total += x + y; }\n` +
+    `total;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, 10);
+  let inits = events.filter((e) => e.event === "VAR_INIT" && e.name !== "total");
+  assert.deepEqual(inits.map((e) => e.name), ["a", "a", "x", "y"]);
+  assert.deepEqual(inits.map((e) => e.value), [1, 2, 3, 4]);
+  let declares = events.filter((e) => e.event === "VAR_DECLARE" && e.name !== "total");
+  assert.deepEqual(declares.map((e) => e.name), ["a", "a", "x", "y"]);
+  assert.ok(events.every((e) => e.name !== "undefined"));
+});
+
+// Self-scan round 3.1, item 4b: object rest (`...rest`) got a
+// DECLARE only — patternBindingValue had no value expression for
+// it, so no VAR_INIT fired and the collected value never appeared
+// in the trace. Fails on the old dist (no VAR_INIT for rest/rest2/
+// inner) and passes on the fixed one (each rest binding gets a
+// VAR_INIT carrying the object minus the destructured keys). The
+// mk() counter also pins the Fix C property: the RHS is still
+// evaluated exactly once per declaration.
+
+test("trace() reports the collected value for object rest bindings", () => {
+  let { events, result } = Iroh.trace(
+    `let n = 0;\n` +
+    `function mk() { n++; return {a: 1, b: 2, c: 3}; }\n` +
+    `let {a, ...rest} = mk();\n` +
+    `let {d: renamed, ...rest2} = {d: 4, e: 5};\n` +
+    `let {f: {g, ...inner}} = {f: {g: 6, h: 7}, i: 8};\n` +
+    `n + a + rest.b + rest.c + renamed + rest2.e + g + inner.h;`,
+    { events: ["VAR"] }
+  );
+  // n=1 (mk called once), a=1, b=2, c=3, renamed=4, e=5, g=6, h=7.
+  assert.equal(result, 29);
+  let restInit = events.find((e) => e.event === "VAR_INIT" && e.name === "rest");
+  assert.ok(restInit);
+  assert.deepEqual(restInit.value, { b: 2, c: 3 });
+  let rest2Init = events.find((e) => e.event === "VAR_INIT" && e.name === "rest2");
+  assert.ok(rest2Init);
+  assert.deepEqual(rest2Init.value, { e: 5 });
+  let innerInit = events.find((e) => e.event === "VAR_INIT" && e.name === "inner");
+  assert.ok(innerInit);
+  assert.deepEqual(innerInit.value, { h: 7 });
+});
+
+// Self-scan round 3.1, item 5: safeValue() read `value instanceof
+// Error` unguarded, so a Proxy with a throwing getPrototypeOf trap
+// aborted the whole trace even though the traced program merely
+// passed the object along — and, where the throw was caught one
+// level up (an arguments array), it collapsed the whole array to
+// the string "[Unserializable]" instead of serializing the one bad
+// element. Both tests fail on the old dist (the first throws
+// "proto boom", the second reports arguments "[Unserializable]")
+// and pass on the fixed one.
+
+test("trace() survives a Proxy whose getPrototypeOf trap throws", () => {
+  let { events, result } = Iroh.trace(
+    `let p = new Proxy({}, { getPrototypeOf() { throw new Error("proto boom"); } });\n` +
+    `1;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, 1);
+  let init = events.find((e) => e.event === "VAR_INIT" && e.name === "p");
+  assert.ok(init);
+  assert.equal(init.value, "[Unserializable]");
+});
+
+test("trace() keeps the arguments array when one argument's getPrototypeOf trap throws", () => {
+  let { events, result } = Iroh.trace(
+    `function f(o) { return 4; }\n` +
+    `let p = new Proxy({}, { getPrototypeOf() { throw new Error("proto boom"); } });\n` +
+    `f(p);`,
+    { events: ["CALL"] }
+  );
+  assert.equal(result, 4);
+  assert.ok(events.length > 0);
+  let call = events.find((e) => e.event === "FUNCTION_CALL");
+  assert.deepEqual(call.arguments, ["[Unserializable]"]);
+});
