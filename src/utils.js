@@ -34,6 +34,9 @@ export function uBranchHash() {
 // patch runs can interleave and collide; every counter is consumed
 // only inside one patch run (hashes, temp vars, anonymous-function
 // names, frame and patcher uids), so resetting per run is safe.
+// The Stage key is deliberately NOT one of these counters: it
+// identifies a live Stage in Iroh.stages (src/stage/index.js keeps
+// its own never-reset sequence), so it must stay unique across runs.
 export function resetPatchCounters() {
   utvidx = 1;
   uidx = 1;
@@ -93,18 +96,52 @@ export function safeValue(value, depth, seen, owner) {
     case "boolean":
       return value;
   }
-  if (value instanceof Error) return { error: value.message };
-  if (typeof value.then === "function") return "[Promise]";
+  // `instanceof` walks the prototype chain, so a Proxy with a
+  // throwing getPrototypeOf trap — or a throwing `message` getter
+  // on an Error — would abort the trace the same way the throwing
+  // `then` getter did. Guard the whole branch and fall back like
+  // any other unserializable value.
+  try {
+    if (value instanceof Error) return { error: value.message };
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  // A throwing getter (e.g. `get then() { throw ... }`) must not abort
+  // the trace: the traced program merely passes the object along and
+  // never reads `.then`. Read it guarded and fall back like any other
+  // unserializable value.
+  let then;
+  try {
+    then = value.then;
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  if (typeof then === "function") return "[Promise]";
   if (depth <= 0) return "[Object]";
   if (seen.has(value)) return "[Circular]";
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.map((v) => safeValue(v, depth - 1, seen, owner));
+    // Element access on a Proxy array can throw the same way: guard
+    // the whole walk, not just each element.
+    try {
+      return value.map((v) => safeValue(v, depth - 1, seen, owner));
+    } catch (e) {
+      return "[Unserializable]";
+    }
   }
   let out = {};
   // Indexed loop, not for...of: the browser bundle is transpiled by
   // buble, which cannot compile for...of.
-  let keys = Object.keys(value);
+  // Object.keys sits outside the per-key try below, so a Proxy whose
+  // ownKeys trap throws (or a throwing [[OwnPropertyKeys]]) would
+  // abort the trace even though the program never enumerates the
+  // object. Guard it the same way.
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch (e) {
+    return "[Unserializable]";
+  }
   for (let ii = 0; ii < keys.length; ++ii) {
     let key = keys[ii];
     try {
