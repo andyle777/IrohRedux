@@ -256,3 +256,114 @@ test("CLI keeps stdout pure JSONL and reroutes a traced program's console.log to
   assert.ok(proc.stderr.includes("MARK_LOG"), "console.log output goes to stderr");
   assert.ok(proc.stderr.includes("MARK_INFO"), "console.info output goes to stderr");
 });
+
+// Self-scan round 3, bug 4: --direct --synthesize used to exit 0
+// with a plain direct-summary — the --direct branch returns first,
+// so the --synthesize branch (and its "--synthesize cannot be
+// combined with --direct" check inside it) was never reached and
+// --synthesize was silently dropped. The conflict is now validated
+// up front with the other flag conflicts (exit 2), and --synthesize
+// alone still produces a synth-summary.
+test("CLI --direct --synthesize is a usage error, --synthesize alone still works", () => {
+  let fs = require("node:fs");
+  let os = require("node:os");
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-cli-direct-synth-"));
+  let file = path.join(dir, "prog.js");
+  fs.writeFileSync(file, "function classify(x) { if (x > 10) { return \"big\"; } return \"small\"; }", "utf8");
+  try {
+    let both = spawnSync(process.execPath, [CLI, file, "--direct", "--synthesize", "--entry", "classify"], { encoding: "utf8" });
+    assert.equal(both.status, 2, "combined flags must exit 2, not 0; stdout: " + both.stdout.slice(0, 300));
+    assert.match(both.stderr, /--synthesize cannot be combined with --direct/);
+    assert.ok(!both.stdout.includes("direct-summary"), "no direct run may happen on a usage error");
+    assert.ok(!both.stdout.includes("synth-summary"), "no synth run may happen on a usage error");
+    let synth = spawnSync(process.execPath, [CLI, file, "--synthesize", "--entry", "classify", "--seeds", "[[5]]"], { encoding: "utf8" });
+    assert.equal(synth.status, 0, "synthesize alone must still exit 0; stderr: " + synth.stderr.slice(0, 300));
+    let lines = synth.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.ok(lines.find((l) => l.type === "synth-summary"), "a synth-summary line is printed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Self-scan round 3, bug 6: withProgramOutputOnStderr used to swap
+// only console.log / console.info, but console.debug and
+// console.dir also write to stdout in Node, and
+// process.stdout.write bypasses console entirely — all three leaked
+// non-JSON lines into stdout. Every stdout line must still parse,
+// and all four marks must land on stderr.
+test("CLI keeps stdout pure JSONL for console.debug, console.dir and direct stdout writes too", () => {
+  let proc = spawnSync(process.execPath, [CLI], {
+    input: 'console.log("MARK_LOG");\nconsole.debug("MARK_DEBUG");\nconsole.dir({mark:"MARK_DIR"});\nprocess.stdout.write("MARK_RAW\\n");\n23 + 19\n',
+    encoding: "utf8",
+  });
+  assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+  // Every stdout line must parse: a leaked print would be a bare
+  // MARK_* line and fail this parse. (Do NOT assert
+  // !stdout.includes("MARK_..."): the marks legitimately appear
+  // inside JSON event lines as traced literal values — the leak
+  // detector is the per-line parse, not a substring search.)
+  let lines = proc.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(lines.length > 1, "expected event lines plus a result line");
+  let result = lines[lines.length - 1];
+  assert.equal(result.type, "result");
+  assert.equal(result.value, 42);
+  assert.ok(proc.stderr.includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_DEBUG"), "console.debug output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_DIR"), "console.dir output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_RAW"), "direct stdout.write goes to stderr");
+});
+
+// Self-scan round 3.1, item 1: --translate runs an evidence trace
+// in-process and used to silence only console.log, so a program's
+// console.dirxml (which writes straight to the stdout stream, not
+// through console.log) and a direct process.stdout.write leaked
+// non-JSON lines into stdout ahead of the translation line. Both
+// are silenced for the evidence trace now, so stdout is exactly
+// the one translation line. (console.table / timeEnd / count route
+// through the swapped console.log and were already silenced —
+// they are in the program to pin that down too.)
+test("CLI --translate keeps stdout pure JSONL for console.dirxml and direct stdout writes", () => {
+  let proc = spawnSync(process.execPath, [CLI, "--translate", "python"], {
+    input: 'console.dirxml({mark:"MARK_DIRXML"});\nprocess.stdout.write("MARK_RAW\\n");\nconsole.table([{mark:"MARK_TABLE"}]);\nfunction f(x) { return x + 1; }\n',
+    encoding: "utf8",
+  });
+  // The translation itself is incomplete (dirxml / stdout.write /
+  // table are not in the v1 scope), so exit 1 — but stdout must
+  // still be pure JSONL: exactly the one translation line.
+  assert.equal(proc.status, 1, "stderr: " + proc.stderr.slice(0, 300));
+  let lines = proc.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(lines.length, 1, "stdout must be exactly the translation line, got: " + proc.stdout.slice(0, 300));
+  assert.equal(lines[0].type, "translation");
+  assert.ok(!proc.stdout.includes("MARK_"), "no program mark may leak into stdout");
+  assert.ok(!proc.stderr.includes("MARK_DIRXML"), "evidence output is silenced, not redirected to stderr");
+  assert.ok(!proc.stderr.includes("MARK_RAW"), "evidence output is silenced, not redirected to stderr");
+});
+
+// Self-scan round 3.1, item 1: the traced-run redirect now covers
+// every stdout-writing console method explicitly, through one
+// Console instance bound to stderr (table formatting, timers,
+// counters and group indentation all carry per-instance state).
+// Measured on Node 24 these already landed on stderr indirectly —
+// table / timeEnd / timeLog / count / group through the swapped
+// console.log, dirxml / clear through the swapped
+// process.stdout.write — so this test passes on the old code too;
+// it locks the contract in so a Node change to those internals
+// cannot silently reopen the leak. The test that fails on old code
+// is the --translate one above: that path swapped only console.log.
+test("CLI keeps stdout pure JSONL for every stdout-writing console method", () => {
+  let proc = spawnSync(process.execPath, [CLI], {
+    input: 'console.table([{mark:"MARK_TABLE"}]);\nconsole.time("MARK_TIMER");\nconsole.timeEnd("MARK_TIMER");\nconsole.time("MARK_TIMER2");\nconsole.timeLog("MARK_TIMER2");\nconsole.count("MARK_COUNT");\nconsole.countReset("MARK_COUNT");\nconsole.count("MARK_COUNT");\nconsole.group("MARK_GROUP");\nconsole.log("MARK_IN_GROUP");\nconsole.groupCollapsed("MARK_GC");\nconsole.log("MARK_GC_IN");\nconsole.groupEnd();\nconsole.groupEnd();\nconsole.dirxml({mark:"MARK_DIRXML"});\nconsole.clear();\n23 + 19\n',
+    encoding: "utf8",
+  });
+  assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+  let lines = proc.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(lines.length > 1, "expected event lines plus a result line");
+  let result = lines[lines.length - 1];
+  assert.equal(result.type, "result");
+  assert.equal(result.value, 42);
+  assert.ok(proc.stderr.includes("MARK_TABLE"), "console.table output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_TIMER"), "console.timeEnd/timeLog output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_COUNT"), "console.count output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_GROUP"), "console.group output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_DIRXML"), "console.dirxml output goes to stderr");
+});
