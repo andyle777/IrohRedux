@@ -156,7 +156,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const util = require("node:util");
 
 const Iroh = require("../dist/iroh-node.js");
 // The singleton carries the label tables and the event projection (see
@@ -189,41 +188,93 @@ function errorLine(e, message) {
 }
 
 function printLine(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+  // The CLI's own JSONL output must bypass the stdout redirect in
+  // withProgramOutputOnStderr: during a traced run
+  // process.stdout.write points at stderr, so printLine writes
+  // through the original function captured at load.
+  ORIG_STDOUT_WRITE(JSON.stringify(obj) + "\n");
 }
 
 function printEventLine(event, language) {
   printLine(Object.assign({}, event, { language: language }));
 }
 
-// Minor fix (2026-11-22): keep stdout a pure JSONL stream on the
-// JavaScript leg too. Every other leg (python, irohscript, basic,
-// cpp) runs the traced program as a child process with the
-// program's stdout redirected to stderr while it runs, so its own
-// prints never mix into the event lines. The JavaScript leg runs
-// in-process, so a traced program's console.log wrote to real
-// stdout, interleaving plain program output with the JSON lines --
-// breaking the lines-are-JSON contract the docs promise and the
-// CLI tests rely on (tests/cli.test.js parses every stdout line).
-// For the duration of the traced run this swaps the global
-// console.log / console.info to write to stderr (console.warn and
-// console.error already do), then restores them in finally. The
-// CLI's own output goes through printLine / process.stdout.write,
-// so the swap never touches it. translate() already swaps
-// console.log for its evidence trace (src/translate.js); this is
-// the same idea for the CLI run paths: --direct, --synthesize,
-// the plain trace, and the --verify second run. util.format keeps
-// Node's own console formatting (objects inspect the same).
-const ORIG_CONSOLE_LOG = console.log;
-const ORIG_CONSOLE_INFO = console.info;
+// Minor fix (2026-11-22), finished in self-scan round 3.1: keep
+// stdout a pure JSONL stream on the JavaScript leg too. Every other
+// leg (python, irohscript, basic, cpp) runs the traced program as a
+// child process with the program's stdout redirected to stderr while
+// it runs, so its own prints never mix into the event lines. The
+// JavaScript leg runs in-process, so a traced program's console.log
+// wrote to real stdout, interleaving plain program output with the
+// JSON lines -- breaking the lines-are-JSON contract the docs
+// promise and the CLI tests rely on (tests/cli.test.js parses every
+// stdout line).
+//
+// For the duration of the traced run every stdout-writing console
+// method is swapped for the same method of one Console instance
+// bound to stderr, and process.stdout.write is pointed at stderr
+// too — a traced program writing to stdout directly bypasses
+// console entirely. The CLI's own output goes through printLine,
+// which writes through the original stdout function captured at
+// load, so the swap never touches it. translate() already silences
+// console output for its evidence trace (src/translate.js); this
+// is the same idea for the CLI run paths: --direct, --synthesize,
+// the plain trace, and the --verify second run.
+//
+// One shared instance, not one swap per method: table formatting,
+// timer labels, counters and group indentation all carry
+// per-instance state, so timeEnd must share its instance with
+// time, countReset with count, and groupEnd with group —
+// redirecting timeEnd alone would make every timer "does not
+// exist". The redirect is explicit for every stdout-writing
+// method rather than relying on Node's internals: on Node 24 most
+// of these already landed on stderr indirectly (table / timeEnd /
+// timeLog / count / group route through the swapped console.log,
+// dirxml / clear through the swapped process.stdout.write), but
+// that is an implementation detail of Node's Console, not a
+// contract — the explicit redirect holds whatever Node does
+// internally. console.warn / console.error / console.assert /
+// console.trace already write to stderr, so they are left alone;
+// console.profile / profileEnd / timeStamp / context / createTask
+// write nothing without the inspector attached, so they need no
+// redirect either.
+const ORIG_STDOUT_WRITE = process.stdout.write.bind(process.stdout);
+const STDERR_CONSOLE = new console.Console({ stdout: process.stderr, stderr: process.stderr });
+// Every console method that writes to stdout in Node (measured on
+// Node 24; see the round-3.1 report). The stateful partners (time,
+// countReset, groupEnd) write nothing themselves but must share
+// the instance, or their state goes missing.
+const STDOUT_CONSOLE_METHODS = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+const ORIG_CONSOLE_METHODS = {};
+for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+  ORIG_CONSOLE_METHODS[STDOUT_CONSOLE_METHODS[ii]] = console[STDOUT_CONSOLE_METHODS[ii]];
+}
 async function withProgramOutputOnStderr(fn) {
-  console.log = (...a) => process.stderr.write(util.format(...a) + "\n");
-  console.info = (...a) => process.stderr.write(util.format(...a) + "\n");
+  for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+    let m = STDOUT_CONSOLE_METHODS[ii];
+    console[m] = STDERR_CONSOLE[m].bind(STDERR_CONSOLE);
+  }
+  // process.stdout.write bypasses console entirely, so a traced
+  // program writing to stdout directly would still break the
+  // contract. Point it at stderr for the run; printLine bypasses
+  // this through ORIG_STDOUT_WRITE, so the CLI's own event /
+  // result lines still land on stdout.
+  let origStdoutWrite = process.stdout.write;
+  process.stdout.write = function (chunk, encoding, callback) {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    return process.stderr.write(chunk, encoding, callback);
+  };
   try {
     return await fn();
   } finally {
-    console.log = ORIG_CONSOLE_LOG;
-    console.info = ORIG_CONSOLE_INFO;
+    for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+      let m = STDOUT_CONSOLE_METHODS[ii];
+      console[m] = ORIG_CONSOLE_METHODS[m];
+    }
+    process.stdout.write = origStdoutWrite;
   }
 }
 
@@ -264,7 +315,7 @@ function printUsage() {
     "and posts the result back. It reconnects with backoff when the\n" +
     "server drops, and stops cleanly on SIGINT/SIGTERM.\n" +
     "Events are streamed as JSON lines on stdout, then a result line.\n" +
-    "A traced JavaScript program's console.log / console.info go to stderr\n" +
+    "A traced JavaScript program's console output (log, info, debug, dir, dirxml, table, time, timeEnd, timeLog, count, group, clear) and direct stdout writes go to stderr\n" +
     "while it runs (the other legs redirect their program stdout already),\n" +
     "so stdout stays pure JSON lines.\n" +
     "Use --events ALL (default) or a comma list of categories, e.g. CALL.\n" +
@@ -819,6 +870,18 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  // --direct and --synthesize are two different drivers of the run;
+  // validate the conflict here with the other flag conflicts, before
+  // any file is read. It used to be checked only inside the
+  // --synthesize branch, which the --direct branch (which returns
+  // first) never reached — so the combination silently ran as a
+  // plain --direct run and dropped --synthesize.
+  if (directMode !== null && synthesizeFlag) {
+    process.stderr.write("--synthesize cannot be combined with --direct\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
   // 1.1.1 (A2): --verify traces the program twice and diffs the
   // events. It is a plain-trace check: it runs no trace under
   // --translate, and a directed or synthesized run is a different
@@ -1061,12 +1124,6 @@ async function main() {
     }
     if (moduleFlag) {
       process.stderr.write("--synthesize cannot run modules (synthesis runs scripts synchronously)\n");
-      printUsage();
-      process.exitCode = 2;
-      return;
-    }
-    if (directMode !== null) {
-      process.stderr.write("--synthesize cannot be combined with --direct\n");
       printUsage();
       process.exitCode = 2;
       return;
