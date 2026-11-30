@@ -77,6 +77,10 @@
 //                             returns an honest 503.
 //   tests/esm.test.mjs      — ESM import of the package itself, through
 //                             the package.json "exports" map.
+//   tests/ai-bridge.test.cjs — the #32 AI interoperability bridge:
+//                             dispatch() over integrations/bridge.cjs,
+//                             execution disabled by default, trusted
+//                             runs return real results + provenance.
 //   python/tests/           — the Python client (unittest), needs python3.
 //   irohscript/tests/       — the IrohScript bootstrap + the
 //                             IrohScript/BASIC tracers (unittest),
@@ -180,6 +184,7 @@ legs.push(
       "tests/suite-summary.test.js",
       "tests/server.test.js",
       "tests/esm.test.mjs",
+      "tests/ai-bridge.test.cjs",
     ],
     { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 },
     parseNodeOutput
