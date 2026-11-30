@@ -8090,6 +8090,9 @@ function uBranchHash() {
 // patch runs can interleave and collide; every counter is consumed
 // only inside one patch run (hashes, temp vars, anonymous-function
 // names, frame and patcher uids), so resetting per run is safe.
+// The Stage key is deliberately NOT one of these counters: it
+// identifies a live Stage in Iroh.stages (src/stage/index.js keeps
+// its own never-reset sequence), so it must stay unique across runs.
 function resetPatchCounters() {
   utvidx = 1;
   uidx = 1;
@@ -8146,18 +8149,52 @@ function safeValue(value, depth, seen, owner) {
     case "boolean":
       return value;
   }
-  if (value instanceof Error) return { error: value.message };
-  if (typeof value.then === "function") return "[Promise]";
+  // `instanceof` walks the prototype chain, so a Proxy with a
+  // throwing getPrototypeOf trap — or a throwing `message` getter
+  // on an Error — would abort the trace the same way the throwing
+  // `then` getter did. Guard the whole branch and fall back like
+  // any other unserializable value.
+  try {
+    if (value instanceof Error) return { error: value.message };
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  // A throwing getter (e.g. `get then() { throw ... }`) must not abort
+  // the trace: the traced program merely passes the object along and
+  // never reads `.then`. Read it guarded and fall back like any other
+  // unserializable value.
+  let then;
+  try {
+    then = value.then;
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  if (typeof then === "function") return "[Promise]";
   if (depth <= 0) return "[Object]";
   if (seen.has(value)) return "[Circular]";
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.map((v) => safeValue(v, depth - 1, seen, owner));
+    // Element access on a Proxy array can throw the same way: guard
+    // the whole walk, not just each element.
+    try {
+      return value.map((v) => safeValue(v, depth - 1, seen, owner));
+    } catch (e) {
+      return "[Unserializable]";
+    }
   }
   let out = {};
   // Indexed loop, not for...of: the browser bundle is transpiled by
   // buble, which cannot compile for...of.
-  let keys = Object.keys(value);
+  // Object.keys sits outside the per-key try below, so a Proxy whose
+  // ownKeys trap throws (or a throwing [[OwnPropertyKeys]]) would
+  // abort the trace even though the program never enumerates the
+  // object. Guard it the same way.
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch (e) {
+    return "[Unserializable]";
+  }
   for (let ii = 0; ii < keys.length; ++ii) {
     let key = keys[ii];
     try {
@@ -9417,6 +9454,334 @@ STAGE1.ContinueStatement = function(node, patcher) {
   }  node.magic = true;
 };
 
+// One DEBUG_VAR_DECLARE call: DECLARE(hash, "name").
+function varDeclareCall(patcher, hash, name) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_DECLARE")
+    },
+    arguments: [
+      parseExpression(hash),
+      {
+        magic: true,
+        type: "Literal",
+        value: name,
+        raw: `"${name}"`
+      }
+    ]
+  };
+}
+
+// One DEBUG_VAR_INIT call: INIT(ihash, DECLARE(...), value).
+function varInitCall(patcher, ihash, declareCall, value) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_INIT")
+    },
+    arguments: [
+      parseExpression(ihash),
+      declareCall,
+      value
+    ]
+  };
+}
+
+// One DECLARE+INIT pair per destructured for-of binding, as
+// ExpressionStatements to run at the top of each iteration. The
+// language already destructures the iteration value into the
+// bindings, so each INIT's value is just the bound identifier — no
+// temp, no member reads. Callers wrap these around the original
+// body in a fresh block (rather than unshifting them into it) so a
+// body block that redeclares a bound name (`{ let a = …; }`) does
+// not put the INIT read in that declaration's TDZ.
+function forOfDestructuringInits(patcher, ihash, declClone, bindings) {
+  let stmts = [];
+  for (let bi = 0; bi < bindings.length; ++bi) {
+    let binding = bindings[bi];
+    let bhash = uBranchHash();
+    patcher.nodes[bhash] = {
+      hash: bhash,
+      node: declClone
+    };
+    let declare = varDeclareCall(patcher, bhash, binding.name);
+    let value = {
+      magic: true,
+      type: "Identifier",
+      name: binding.name
+    };
+    stmts.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: varInitCall(patcher, ihash, declare, value)
+    });
+  }
+  return stmts;
+}
+
+// Collect the identifiers bound by a destructuring pattern. `base`
+// is the member steps from the destructured value to the value this
+// pattern destructures. Each entry is
+// { name, steps, fallback, fallbackAfter, rest, index }:
+// - steps: [{ key, computed }] member steps from the temp holding
+//   the whole init value (`{a: {b}}` gives b the steps [a, b]).
+// - fallback / fallbackAfter: an AssignmentPattern default — the
+//   value is `(base-so-far ?? fallback)` once `fallbackAfter` steps
+//   have been applied, then the remaining steps apply on top, so a
+//   nested default (`{a: {b} = {}}`) guards the right level instead
+//   of reading through undefined.
+// - rest: "array" (`...r` in an ArrayPattern, value `base.slice(i)`)
+//   or "object" (`...r` in an ObjectPattern, value a copy of `base`
+//   with the sibling keys deleted — see objectRestValue). An object
+//   rest binding also carries `excluded`, the sibling keys at its
+//   level as [{ key, computed }] (the key, not the bound name:
+//   `{a: b, ...r}` excludes `a`).
+function collectPatternBindings(pattern, base, out) {
+  if (pattern.type === "Identifier") {
+    out.push({ name: pattern.name, steps: base, fallback: null, fallbackAfter: -1, rest: null, index: 0 });
+    return;
+  }
+  if (pattern.type === "AssignmentPattern") {
+    let before = out.length;
+    collectPatternBindings(pattern.left, base, out);
+    for (let ii = before; ii < out.length; ++ii) {
+      out[ii].fallback = pattern.right;
+      out[ii].fallbackAfter = base.length;
+    }
+    return;
+  }
+  if (pattern.type === "ObjectPattern") {
+    for (let ii = 0; ii < pattern.properties.length; ++ii) {
+      let prop = pattern.properties[ii];
+      if (prop.type === "RestElement") {
+        if (prop.argument.type === "Identifier") {
+          // Sibling keys the rest value must exclude: every other
+          // property's key at this level.
+          let excluded = [];
+          for (let jj = 0; jj < pattern.properties.length; ++jj) {
+            let sibling = pattern.properties[jj];
+            if (sibling.type === "RestElement") continue;
+            let computed = !!sibling.computed || sibling.key.type !== "Identifier";
+            excluded.push({ key: sibling.key, computed: computed });
+          }
+          out.push({ name: prop.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "object", index: 0, excluded: excluded });
+        } else {
+          collectPatternBindings(prop.argument, base, out);
+        }
+        continue;
+      }
+      // A Literal key (`{"a-b": v}`) or a computed key needs a
+      // computed member access; a plain Identifier key is a dot read.
+      let computed = !!prop.computed || prop.key.type !== "Identifier";
+      collectPatternBindings(prop.value, base.concat([{ key: prop.key, computed: computed }]), out);
+    }
+    return;
+  }
+  if (pattern.type === "ArrayPattern") {
+    for (let ii = 0; ii < pattern.elements.length; ++ii) {
+      let el = pattern.elements[ii];
+      if (el === null) continue; // hole
+      if (el.type === "RestElement") {
+        if (el.argument.type === "Identifier") {
+          out.push({ name: el.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "array", index: ii });
+        } else {
+          collectPatternBindings(el.argument, base, out);
+        }
+        continue;
+      }
+      collectPatternBindings(el, base.concat([{
+        key: { magic: true, type: "Literal", value: ii },
+        computed: true
+      }]), out);
+    }
+    return;
+  }
+}
+
+// The value expression for one collected binding, read off the temp
+// identifier `tmp` holding the whole init value: `tmp` plus the
+// member steps, with any AssignmentPattern default applied at the
+// level it guards.
+function patternBaseValue(tmp, binding) {
+  let expr = {
+    magic: true,
+    type: "Identifier",
+    name: tmp
+  };
+  for (let ii = 0; ii < binding.steps.length; ++ii) {
+    let step = binding.steps[ii];
+    expr = {
+      magic: true,
+      type: "MemberExpression",
+      object: expr,
+      property: step.key,
+      computed: step.computed
+    };
+    if (binding.fallback !== null && binding.fallbackAfter === ii + 1) {
+      expr = {
+        magic: true,
+        type: "LogicalExpression",
+        operator: "??",
+        left: expr,
+        right: binding.fallback
+      };
+    }
+  }
+  if (binding.fallback !== null && binding.fallbackAfter === 0) {
+    expr = {
+      magic: true,
+      type: "LogicalExpression",
+      operator: "??",
+      left: expr,
+      right: binding.fallback
+    };
+  }
+  return expr;
+}
+
+// Value expression for an object-rest binding (`...rest`): a copy
+// of the destructured object with the sibling keys removed, built
+// as an IIFE over the base value so the source object is read once:
+// ((o) => { var r = {...o}; delete r.k; ...; return r; })(base).
+// Spread copies own enumerable string and symbol keys, like rest
+// itself; the keys are deleted off the fresh copy, so deleting
+// always succeeds. Two known gaps vs the real destructuring: a
+// computed sibling key is evaluated a second time by the `delete`
+// (the real destructuring evaluates it once), and a throwing getter
+// on an excluded key is read by the spread where the real
+// destructuring never reads it — both only matter for programs
+// whose keys or getters have side effects.
+function objectRestValue(tmp, binding) {
+  let base = patternBaseValue(tmp, binding);
+  let src = "$$irohRestSrc" + uid();
+  let dst = "$$irohRestDst" + uid();
+  let body = [{
+    magic: true,
+    type: "VariableDeclaration",
+    kind: "var",
+    declarations: [{
+      magic: true,
+      type: "VariableDeclarator",
+      id: {
+        magic: true,
+        type: "Identifier",
+        name: dst
+      },
+      init: {
+        magic: true,
+        type: "ObjectExpression",
+        properties: [{
+          magic: true,
+          type: "SpreadElement",
+          argument: {
+            magic: true,
+            type: "Identifier",
+            name: src
+          }
+        }]
+      }
+    }]
+  }];
+  let excluded = binding.excluded || [];
+  for (let ii = 0; ii < excluded.length; ++ii) {
+    // Clone the key out of the user AST and magic the whole clone:
+    // a raw Identifier key would be re-instrumented by later stages.
+    let key = cloneNode(excluded[ii].key);
+    deepMagicPatch(key);
+    body.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: {
+        magic: true,
+        type: "UnaryExpression",
+        operator: "delete",
+        prefix: true,
+        argument: {
+          magic: true,
+          type: "MemberExpression",
+          object: {
+            magic: true,
+            type: "Identifier",
+            name: dst
+          },
+          property: key,
+          computed: excluded[ii].computed
+        }
+      }
+    });
+  }
+  body.push({
+    magic: true,
+    type: "ReturnStatement",
+    argument: {
+      magic: true,
+      type: "Identifier",
+      name: dst
+    }
+  });
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "ArrowFunctionExpression",
+      id: null,
+      params: [{
+        magic: true,
+        type: "Identifier",
+        name: src
+      }],
+      body: {
+        magic: true,
+        type: "BlockStatement",
+        body: body
+      },
+      generator: false,
+      async: false,
+      expression: false
+    },
+    arguments: [base]
+  };
+}
+
+// The value expression for one collected binding. An object-rest
+// binding now gets one too (objectRestValue), so its DECLARE is
+// followed by a VAR_INIT like every other binding.
+function patternBindingValue(tmp, binding) {
+  if (binding.rest === "object") return objectRestValue(tmp, binding);
+  let expr = patternBaseValue(tmp, binding);
+  if (binding.rest === "array") {
+    expr = {
+      magic: true,
+      type: "CallExpression",
+      callee: {
+        magic: true,
+        type: "MemberExpression",
+        object: expr,
+        property: {
+          magic: true,
+          type: "Identifier",
+          name: "slice"
+        },
+        computed: false
+      },
+      arguments: [{
+        magic: true,
+        type: "Literal",
+        value: binding.index
+      }]
+    };
+  }
+  return expr;
+}
+
 STAGE1.VariableDeclaration = function(node, patcher) {
   if (node.magic) return;
   let ihash = uBranchHash();
@@ -9438,6 +9803,65 @@ STAGE1.VariableDeclaration = function(node, patcher) {
     if (decl.magic) continue;
     let init = decl.init;
     decl.magic = true;
+    // Destructuring declarations (`let {a} = {...}`, `const [x] = [...]`):
+    // decl.id is a pattern, not an Identifier, so decl.id.name is
+    // undefined and the old code emitted one VAR_DECLARE/VAR_INIT
+    // named "undefined" carrying the whole RHS as its value. Emit one
+    // pair per bound identifier instead, with the extracted value.
+    // The RHS is evaluated exactly once: it is passed as the argument
+    // of an arrow IIFE whose parameter holds it, and each binding's
+    // INIT reads its member off that parameter. The IIFE returns the
+    // parameter, so the declaration still destructures the RHS value.
+    // (A `for (let {a} of …)` declarator has no init to wrap, so it
+    // is handled separately in STAGE1.ForOfStatement; `let {} = x`
+    // binds nothing and is left unwrapped.)
+    if ((decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") && init !== null) {
+      let bindings = [];
+      collectPatternBindings(decl.id, [], bindings);
+      if (bindings.length === 0) continue;
+      let tmp = "$$irohDestr" + uid();
+      let seq = [];
+      for (let bi = 0; bi < bindings.length; ++bi) {
+        let binding = bindings[bi];
+        let bhash = uBranchHash();
+        patcher.nodes[bhash] = {
+          hash: bhash,
+          node: declClone
+        };
+        let declare = varDeclareCall(patcher, bhash, binding.name);
+        let value = patternBindingValue(tmp, binding);
+        seq.push(varInitCall(patcher, ihash, declare, value));
+      }
+      seq.push({
+        magic: true,
+        type: "Identifier",
+        name: tmp
+      });
+      decl.init = {
+        magic: true,
+        type: "CallExpression",
+        callee: {
+          magic: true,
+          type: "ArrowFunctionExpression",
+          id: null,
+          params: [{
+            magic: true,
+            type: "Identifier",
+            name: tmp
+          }],
+          body: {
+            magic: true,
+            type: "SequenceExpression",
+            expressions: seq
+          },
+          generator: false,
+          async: false,
+          expression: true
+        },
+        arguments: [init]
+      };
+      continue;
+    }
     let dhash = uBranchHash();
     // create node link
     patcher.nodes[dhash] = {
@@ -9872,12 +10296,54 @@ STAGE1.ForInStatement = function(node, patcher) {
 };
 
 STAGE1.ForOfStatement = function(node, patcher) {
+  // Destructured for-of bindings (`for (let {a} of …)`): the loop
+  // head is marked magic below and never reaches
+  // VariableDeclaration, so without this no VAR_DECLARE fires at
+  // all — not even the Fix C path, which needs an init to wrap.
+  // Collect the bindings first (before the head is marked magic, so
+  // the node links are clean) and emit one DECLARE+INIT per binding
+  // per iteration around the body, below.
+  let left = node.left;
+  let bindings = null;
+  let ihash = 0;
+  let declClone = null;
+  if (left && left.type === "VariableDeclaration" && left.declarations.length === 1) {
+    let decl = left.declarations[0];
+    if (decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") {
+      let found = [];
+      collectPatternBindings(decl.id, [], found);
+      if (found.length > 0) {
+        bindings = found;
+        ihash = uBranchHash();
+        declClone = cloneNode(decl);
+        patcher.nodes[ihash] = {
+          hash: ihash,
+          node: cloneNode(left)
+        };
+      }
+    }
+  }
   node.left.magic = true;
   patcher.pushScope(node);
   patcher.walk(node.left, patcher, patcher.stage);
   patcher.walk(node.right, patcher, patcher.stage);
   patcher.walk(node.body, patcher, patcher.stage);
   patcher.popScope();
+  if (bindings !== null) {
+    // A bare function declaration as the loop body cannot be wrapped
+    // in a block without changing its scoping (Annex B), so that
+    // corner keeps the old behaviour — no VAR events — instead of
+    // silently changing what the program means.
+    if (node.body.type !== "FunctionDeclaration") {
+      let stmts = forOfDestructuringInits(patcher, ihash, declClone, bindings);
+      stmts.push(node.body);
+      node.body = {
+        magic: true,
+        type: "BlockStatement",
+        body: stmts
+      };
+    }
+  }
 };
 
 STAGE1.WhileStatement = function(node, patcher) {
@@ -10123,7 +10589,18 @@ STAGE3.CatchClause = function(node, patcher) {
 STAGE3.FinalClause = function(node, patcher) {
   if (node.magic) return;
   patcher.pushScope(node);
-  patcher.walk(node, patcher, patcher.stage);
+  // No walk here: the finalizer was already walked as part of the
+  // enclosing try — STAGE3.BlockStatement calls patcher.walk(child)
+  // on the whole try before calling FinalClause, and acorn-walk's
+  // base TryStatement visitor descends into the finalizer, so its
+  // inner try/switch/catch statements are already instrumented.
+  // Walking it again spliced a second ENTER/LEAVE pair around every
+  // inner try/switch and a second pair into every inner catch
+  // (a try/catch in finally gave TRY_ENTER 3 instead of 2 and
+  // CATCH_ENTER 2 instead of 1; a lone switch in finally gave
+  // SWITCH_ENTER 2 instead of 1). FinalClause is only ever called
+  // from that BlockStatement path, so dropping the walk loses no
+  // instrumentation.
 
   let hash = uBranchHash();
   // create node link
@@ -11009,7 +11486,7 @@ Patcher.prototype.applyPatches = function(ast) {
 //     because `#m` cannot be named outside the class body.
 //
 // How the apply works: the decorator invocation reuses the existing
-// DEBUG_FUNCTION_CALL link (`$$STx1.$N(hash, null, dec, null,
+// DEBUG_FUNCTION_CALL link (`$$STx<n>.$N(hash, null, dec, null,
 // [value, context])`), so the call fires a normal FUNCTION_CALL
 // before/after pair for the decorator, with the right frame and
 // try/catch behaviour, and no new instruction type is needed. The
@@ -11053,7 +11530,7 @@ function lit(value) {
   return { type: "Literal", value: value };
 }
 
-// A magic call to a stage debug link: $$STx1.$N(...args).
+// A magic call to a stage debug link: $$STx<n>.$N(...args).
 function linkCall(patcher, linkName, args) {
   return magic({
     type: "CallExpression",
@@ -13803,6 +14280,20 @@ var _debug = /*#__PURE__*/Object.freeze({
   DEBUG_VAR_INIT: DEBUG_VAR_INIT
 });
 
+// Stage-key sequence: never reset. The key is both the generated
+// script's stage variable (`const $$STx<n> = Iroh.stages["$$STx<n>"]`,
+// see src/patches/stage1.js) and the key under which the Stage
+// registers in Iroh.stages (src/index.js), so two live Stages must
+// never share one. uid() cannot serve: resetPatchCounters() restores
+// it per patch run, for byte-stable event hashes, so every Stage got
+// `$$STx1` — and the second of two concurrent traceModule() calls
+// overwrote the first in Iroh.stages, so both modules dispatched to
+// the second stage (first trace: 0 events, second: both traces'
+// events). This counter is separate and monotonic, mirroring
+// tracedModuleSeq in src/setup.js. It lives here, not in utils.js,
+// so it is not extended onto the Iroh prototype.
+let stageKeySeq = 1;
+
 class Stage {
   constructor(input, opt = {}) {
     // validate
@@ -13811,7 +14302,7 @@ class Stage {
     }
     this.input = input;
     // unique session key
-    this.key = `$$STx${uid()}`;
+    this.key = `$$STx${stageKeySeq++}`;
     this.links = {};
     this.nodes = null;
     this.symbols = null;
@@ -14310,7 +14801,7 @@ function createTraceRun(iroh, code, options) {
 }
 
 // Compile a Stage's generated script into a runnable function. The
-// generated script starts with `const $$STx1 = Iroh.stages[...]` —
+// generated script starts with `const $$STx<n> = Iroh.stages[...]` —
 // it needs an `Iroh` binding in scope that is this instance. eval()
 // inside the library has no such binding (the class is named Iroh,
 // the instance is not), so run the script through a fresh Function
@@ -14557,13 +15048,13 @@ let irohStagesHadPrevious = false;
 let irohStagesPrevious = void 0;
 
 // Temp-file sequence for traceModule()/directModule(): never reset.
-// Stage keys repeat across traces in one process (resetPatchCounters
-// restores the uid counter per patch, for byte-stable hashes), so a
-// temp filename built from the stage key alone repeats too — and
-// Node's ESM loader caches modules by URL, so a repeat returns the
-// FIRST trace's module without executing the new code (a later trace
-// of the same file then "succeeds" with 0 events). The sequence keeps
-// every temp file URL unique while the stage key stays deterministic.
+// Stage keys are unique per Stage (a never-reset sequence in
+// src/stage/index.js), so the temp filename would be unique on the
+// key alone — but the sequence stays as belt-and-braces: Node's ESM
+// loader caches modules by URL, so a repeat URL returns the FIRST
+// trace's module without executing the new code (a later trace of
+// the same file then "succeeds" with 0 events). The sequence keeps
+// every temp file URL unique even if the key scheme ever changes.
 let tracedModuleSeq = 0;
 
 // traceModule import-specifier rewriting (1.1.1): Node's ESM loader
@@ -14584,22 +15075,35 @@ let tracedModuleSeq = 0;
 // a new failure mode.
 
 // Resolve a relative import specifier against the real filesystem:
-// "./foo" -> ./foo.js if that file exists, else ./foo/index.js.
-// Already-suffixed specifiers resolve as-is. Returns the absolute
-// path, or null when nothing on disk matches.
+// "./foo" -> ./foo.js if that file exists, else ./foo.mjs, ./foo.cjs,
+// ./foo.json, ./foo/index.js, ./foo/index.mjs, ./foo/index.cjs,
+// ./foo/index.json, in that order. Already-suffixed specifiers
+// resolve as-is. Returns the absolute path, or null when nothing on
+// disk matches. The order follows Node's ESM resolution closely
+// enough to keep precedence for the existing .js cases: the exact
+// path first, then the file extensions in Node's lookup order
+// (.js before .mjs/.cjs/.json), then the directory index forms in
+// the same extension order. A .cjs target loads as CJS through the
+// mirror (mirrored .js files with module syntax are renamed .mjs;
+// .cjs files are copied verbatim and keep loading as CJS).
 function resolveRelativeTarget(fs, path, baseDir, spec) {
   let candidate = path.resolve(baseDir, spec);
   try {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-  } catch (e) { /* fall through to the .js / index.js tries */ }
-  let withJs = candidate + ".js";
-  try {
-    if (fs.existsSync(withJs) && fs.statSync(withJs).isFile()) return withJs;
-  } catch (e) { /* fall through */ }
-  let indexJs = path.join(candidate, "index.js");
-  try {
-    if (fs.existsSync(indexJs) && fs.statSync(indexJs).isFile()) return indexJs;
-  } catch (e) { /* fall through */ }
+  } catch (e) { /* fall through to the extension tries */ }
+  let suffixes = [".js", ".mjs", ".cjs", ".json"];
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let withExt = candidate + suffixes[ii];
+    try {
+      if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) return withExt;
+    } catch (e) { /* fall through */ }
+  }
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let indexFile = path.join(candidate, "index" + suffixes[ii]);
+    try {
+      if (fs.existsSync(indexFile) && fs.statSync(indexFile).isFile()) return indexFile;
+    } catch (e) { /* fall through */ }
+  }
   return null;
 }
 
@@ -14700,7 +15204,7 @@ function mirroredPath(ctx, resolved) {
 
 // Is `node` the DEBUG-literal wrapper the patcher puts around a
 // dynamic import's specifier in generated code —
-// `import($$STx1.$30(10, "./dyn"))`? The wrapper is always a call
+// `import($$STx<n>.$30(10, "./dyn"))`? The wrapper is always a call
 // `<stage>.$<n>(<id>, <literal>)`: a member call with a numeric id
 // first and the literal second. Returns the inner string literal, or
 // null. The match is on the shape, not on which DEBUG number it is,
@@ -15211,7 +15715,7 @@ function importTracedModule(iroh, run, options) {
 // How it runs: the instrumented code is written to a temp `.mjs` file
 // and dynamic-imported — Node 24's vm.SourceTextModule still needs
 // --experimental-vm-modules, so it is not used. The generated script's
-// header (`const $$STx1 = Iroh.stages[...]`) cannot name an `Iroh`
+// header (`const $$STx<n> = Iroh.stages[...]`) cannot name an `Iroh`
 // binding in a module, so it is rewritten to a `globalThis.__irohStages`
 // registry holding the same `Iroh.stages` object the _Stage wrapper
 // registers into — instance identity is exact in both the CJS and ESM
@@ -20791,10 +21295,19 @@ function translateFromJS(iroh, code, to, options) {
   } else {
   // The evidence trace must not leak the program's
   // output: translate() is a pure function, so the tracer's output
-  // is silenced for the duration. Note the program's console.log
+  // is silenced for the duration. Note the program's console output
   // runs natively (the instrumenter does not rewrite it — Iroh.log
-  // is only the fixtures' explicit print), so the global
-  // console.log is swapped, not just Iroh.log.
+  // is only the fixtures' explicit print), so the global console
+  // methods are swapped, not just Iroh.log. Every stdout-writing
+  // console method is silenced, not just log: console.dirxml
+  // writes straight to the stdout stream (it does not route
+  // through console.log the way table / timeEnd / count do), and
+  // process.stdout.write bypasses console entirely, so both leaked
+  // non-JSON lines into stdout ahead of the translation line
+  // (round 3.1, item 1). The rest are silenced explicitly too, so
+  // the silence does not depend on Node's internal this.log
+  // routing. console.warn / console.error / console.assert /
+  // console.trace already write to stderr, so they are left alone.
   // process.exit is stubbed too, for the same reason: a translated
   // BASIC program ends with process.exit(0) (its END), and the
   // evidence trace runs the program in-process — without the stub,
@@ -20806,10 +21319,21 @@ function translateFromJS(iroh, code, to, options) {
   // there is no process to stub, and a process.exit in the traced
   // code falls through to the evidence-unavailable path.)
   let originalLog = iroh.log;
-  let originalConsoleLog = typeof console !== "undefined" ? console.log : null;
+  let stdoutConsoleMethods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+  let originalConsoleMethods = {};
+  if (typeof console !== "undefined") {
+    for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+      let m = stdoutConsoleMethods[ii];
+      if (typeof console[m] === "function") {
+        originalConsoleMethods[m] = console[m];
+        console[m] = function() {};
+      }
+    }
+  }
+  let originalStdoutWrite = (typeof process !== "undefined" && process && process.stdout && typeof process.stdout.write === "function") ? process.stdout.write : null;
   let originalExit = (typeof process !== "undefined" && process && typeof process.exit === "function") ? process.exit : null;
   iroh.log = function() {};
-  if (originalConsoleLog) console.log = function() {};
+  if (originalStdoutWrite) process.stdout.write = function() { return true; };
   if (originalExit) {
     process.exit = function(code) {
       let err = new Error("__iroh_end");
@@ -20830,7 +21354,13 @@ function translateFromJS(iroh, code, to, options) {
     }
   } finally {
     iroh.log = originalLog;
-    if (originalConsoleLog) console.log = originalConsoleLog;
+    if (typeof console !== "undefined") {
+      for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+        let m = stdoutConsoleMethods[ii];
+        if (originalConsoleMethods[m]) console[m] = originalConsoleMethods[m];
+      }
+    }
+    if (originalStdoutWrite) process.stdout.write = originalStdoutWrite;
     if (originalExit) process.exit = originalExit;
   }
   }
