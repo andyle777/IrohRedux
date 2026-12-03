@@ -39,6 +39,7 @@
 
 import { analyze } from "./analyze";
 import { toVector } from "./vectors";
+import { withProgramOutputOnStderr, withProgramOutputOnStderrAsync } from "./utils";
 
 export const SCAN_DEFAULTS = {
   maxFindings: 200,
@@ -96,10 +97,17 @@ export function scan(events, options) {
 // Scan a JS script: trace it, then scan the events. Options are
 // trace()'s, plus `analyze` (thresholds / source override — `source`
 // defaults to the code), `language` (default "javascript"),
-// `maxFindings` and `includeEvents`.
+// `maxFindings` and `includeEvents`. Like scanTraceAsync below,
+// the traced run goes through withProgramOutputOnStderr so the
+// traced program's prints land on stderr, not the library caller's
+// stdout (item-6 extension — the sync pair was measured leaking
+// the same way as the async pair did before its fix).
 export function scanTrace(code, options) {
   options = options || {};
-  let out = this.trace(code, options);
+  let iroh = this;
+  let out = withProgramOutputOnStderr(function() {
+    return iroh.trace(code, options);
+  });
   // Copy: scanOptions defaults (source, language) are written onto this
   // object, and aliasing the caller's options.analyze would mutate
   // their object as a side effect of scanning.
@@ -116,7 +124,10 @@ export function scanTrace(code, options) {
 }
 
 // Async version of scanTrace(): scripts with top-level await, via
-// traceAsync(). Returns a Promise of the scan document.
+// traceAsync(). Returns a Promise of the scan document. Like
+// analyzeTraceAsync, the traced run goes through
+// withProgramOutputOnStderrAsync so the traced program's prints
+// land on stderr, not the library caller's stdout.
 export function scanTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
@@ -129,7 +140,9 @@ export function scanTraceAsync(code, options) {
   if (options.includeEvents !== void 0 && scanOptions.includeEvents === void 0) {
     scanOptions.includeEvents = options.includeEvents;
   }
-  return iroh.traceAsync(code, options).then(function(out) {
+  return withProgramOutputOnStderrAsync(function() {
+    return iroh.traceAsync(code, options);
+  }).then(function(out) {
     return scan(out.events, scanOptions);
   });
 }

@@ -94,6 +94,7 @@ export function isStatement(type) {
     type === "ExpressionStatement" ||
     type === "ForInStatement" ||
     type === "ForStatement" ||
+    type === "ForOfStatement" ||
     type === "IfStatement" ||
     type === "LabeledStatement" ||
     type === "ReturnStatement" ||

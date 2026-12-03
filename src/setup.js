@@ -1,6 +1,7 @@
 import { CATEGORY, INSTR, OP } from "./labels";
 import { VERSION, IS_BROWSER } from "./cfg";
 import { parse } from "./helpers";
+import { withProgramOutputOnStderr, withProgramOutputOnStderrAsync } from "./utils";
 
 export function setup() {
   this.generateCategoryBits();
@@ -252,23 +253,31 @@ function compileRunner(iroh, stage, allowAsync) {
 // A parse error throws before running; a runtime error throws with the
 // events that fired before it attached as error.events. Top-level
 // await and modules are rejected with a pointer at traceAsync() /
-// traceModule() instead of a bare SyntaxError.
+// traceModule() instead of a bare SyntaxError. The run itself goes
+// through withProgramOutputOnStderr: the traced program's prints
+// are redirected to stderr while it runs, so a library caller's
+// stdout stays theirs (item-6 extension — the analyze/scan entry
+// points got this guard first; the primitive was measured leaking
+// the same way).
 export function trace(code, options) {
   options = options || {};
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
     throw new Error("Iroh.trace() cannot run modules — use Iroh.traceModule()");
   }
-  let run = createTraceRun(this, code, options);
-  let runner = compileRunner(this, run.stage, false);
+  let iroh = this;
+  let run = createTraceRun(iroh, code, options);
+  let runner = compileRunner(iroh, run.stage, false);
   let result;
   try {
-    result = runner(this);
+    result = withProgramOutputOnStderr(function() {
+      return runner(iroh);
+    });
   } catch (e) {
     attachTraceEvents(e, run.events);
-    releaseTraceRun(this, run);
+    releaseTraceRun(iroh, run);
     throw e;
   }
-  releaseTraceRun(this, run);
+  releaseTraceRun(iroh, run);
   return { events: run.events, result: result };
 };
 
@@ -317,7 +326,11 @@ export const runInternals = { createTraceRun, compileRunner, importTracedModule,
 // wrapper in compileRunner. The returned `result` is the awaited value.
 // Written as a plain Promise chain (no async/await syntax) because the
 // browser bundle is transpiled by buble, which cannot compile async
-// functions.
+// functions. The run goes through withProgramOutputOnStderrAsync: the
+// traced program's prints are redirected to stderr from the first
+// step until the run settles — async continuations included — so a
+// library caller's stdout stays theirs (item-6 extension, same
+// treatment as the sync trace() above).
 export function traceAsync(code, options) {
   options = options || {};
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
@@ -331,46 +344,48 @@ export function traceAsync(code, options) {
   // parse errors) — but traceAsync() returns a promise, so a sync
   // throw would escape assert.rejects and any .catch on the caller.
   // Reject instead.
+  let iroh = this;
   let run;
   try {
-    run = createTraceRun(this, code, Object.assign({}, options, {
+    run = createTraceRun(iroh, code, Object.assign({}, options, {
       stageOptions: stageOptions,
     }));
   } catch (e) {
     return Promise.reject(e);
   }
-  let runner = compileRunner(this, run.stage, true);
-  let result;
-  try {
-    result = runner(this);
-  } catch (e) {
-    attachTraceEvents(e, run.events);
-    releaseTraceRun(this, run);
-    throw e;
-  }
-  let out = { events: run.events, result: result };
-  if (result && typeof result.then === "function") {
-    // The run is not over until the promise settles: async
-    // continuations may still fire events. Release only then.
-    let iroh = this;
-    return result.then(
-      (value) => {
-        out.result = value;
-        releaseTraceRun(iroh, run);
-        return out;
-      },
-      // Like the sync path, an async failure carries the events that
-      // fired before it — otherwise the trace of a rejected program is
-      // lost entirely.
-      (err) => {
-        attachTraceEvents(err, out.events);
-        releaseTraceRun(iroh, run);
-        throw err;
-      }
-    );
-  }
-  releaseTraceRun(this, run);
-  return Promise.resolve(out);
+  let runner = compileRunner(iroh, run.stage, true);
+  return withProgramOutputOnStderrAsync(function() {
+    let result;
+    try {
+      result = runner(iroh);
+    } catch (e) {
+      attachTraceEvents(e, run.events);
+      releaseTraceRun(iroh, run);
+      throw e;
+    }
+    let out = { events: run.events, result: result };
+    if (result && typeof result.then === "function") {
+      // The run is not over until the promise settles: async
+      // continuations may still fire events. Release only then.
+      return result.then(
+        function(value) {
+          out.result = value;
+          releaseTraceRun(iroh, run);
+          return out;
+        },
+        // Like the sync path, an async failure carries the events that
+        // fired before it — otherwise the trace of a rejected program is
+        // lost entirely.
+        function(err) {
+          attachTraceEvents(err, out.events);
+          releaseTraceRun(iroh, run);
+          throw err;
+        }
+      );
+    }
+    releaseTraceRun(iroh, run);
+    return out;
+  });
 };
 
 // Whether this is Node.js. `process.versions.node` is the check — the

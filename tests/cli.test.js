@@ -313,6 +313,36 @@ test("CLI keeps stdout pure JSONL for console.debug, console.dir and direct stdo
   assert.ok(proc.stderr.includes("MARK_RAW"), "direct stdout.write goes to stderr");
 });
 
+// Self-scan round 3.1 follow-up, closed in the Track A round:
+// fs.writeSync(1, …) writes to the raw descriptor and bypassed
+// BOTH redirect layers (the console swap and the
+// process.stdout.write swap), so a module program could still
+// leak a non-JSON line into the CLI's stdout. withProgramOutput-
+// OnStderr now also rewrites fd 1 to fd 2 in fs.writeSync /
+// fs.write for the run. Fails on the old code (MARK_WRITESYNC is
+// a bare stdout line and the parse below throws) and passes on
+// the fixed one (both marks on stderr, stdout pure JSONL).
+test("CLI keeps stdout pure JSONL when a module writes to fd 1 through fs", () => {
+  let fs = require("node:fs");
+  let os = require("node:os");
+  let tmp = path.join(os.tmpdir(), "iroh-cli-fd1-" + Date.now() + ".mjs");
+  fs.writeFileSync(tmp,
+    "import fs from \"node:fs\";\n" +
+    "fs.writeSync(1, \"MARK_WRITESYNC\\n\");\n" +
+    "await new Promise((resolve) => { fs.write(1, \"MARK_WRITE\\n\", () => resolve()); });\n" +
+    "export const x = 42;\n");
+  try {
+    let proc = spawnSync(process.execPath, [CLI, tmp], { encoding: "utf8" });
+    assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+    let lines = proc.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.ok(lines.length > 1, "expected event lines on stdout");
+    assert.ok(proc.stderr.includes("MARK_WRITESYNC"), "fs.writeSync(1) output goes to stderr");
+    assert.ok(proc.stderr.includes("MARK_WRITE"), "fs.write(1) output goes to stderr");
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});
+
 // Self-scan round 3.1, item 1: --translate runs an evidence trace
 // in-process and used to silence only console.log, so a program's
 // console.dirxml (which writes straight to the stdout stream, not

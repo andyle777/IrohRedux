@@ -103,6 +103,88 @@ test("traceAsync() rethrows a primitive rejection unchanged", async () => {
   assert.equal(caught, "async-oops");
 });
 
+// Item-6 extension (Track A follow-on): the primitives themselves
+// ran the traced program in-process with no stdout redirect, so a
+// library caller's stdout took the program's prints raw — the
+// analyze/scan entry points were fixed first, and the guard now
+// lives in trace()/traceAsync() too (withProgramOutputOnStderr /
+// withProgramOutputOnStderrAsync in src/utils.js). Fails on the
+// old code (both marks captured on stdout) and passes on the
+// fixed one (nothing on stdout, both marks on stderr, streams
+// restored afterwards).
+test("trace() keeps the traced program's prints off the caller's stdout", () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let origLog = console.log;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let out;
+  try {
+    out = Iroh.trace(
+      `console.log("MARK_LOG");\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(out.result, 42);
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+  assert.equal(console.log, origLog, "console methods are restored after the run");
+  assert.equal(process.stdout.write, origOut, "stdout.write is restored after the run");
+});
+
+test("traceAsync() keeps the traced program's prints off the caller's stdout", async () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let out;
+  try {
+    out = await Iroh.traceAsync(
+      `console.log("MARK_LOG");\n` +
+      `await Promise.resolve(1);\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(out.result, 42);
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+  assert.equal(process.stdout.write, origOut, "stdout.write is restored after the run settles");
+});
+
 test("trace() with an empty events list collects nothing but still runs", () => {
   let { events, result } = Iroh.trace("let x = 1 + 1; x;", { events: [] });
   assert.deepEqual(events, []);
@@ -411,6 +493,108 @@ test("trace() reports the collected value for object rest bindings", () => {
   let innerInit = events.find((e) => e.event === "VAR_INIT" && e.name === "inner");
   assert.ok(innerInit);
   assert.deepEqual(innerInit.value, { h: 7 });
+});
+
+// Self-scan round 3.1 follow-ups, closed in the Track A round:
+// (1) for-in destructuring was silent — STAGE1.ForInStatement
+// marked the head magic and walked on without the binding
+// collection ForOfStatement got in 3.1, so `for (let {a} in …)`
+// emitted no VAR events at all. Both loop handlers now share the
+// collection/wrap helpers. Fails on the old dist (no VAR_INIT for
+// n) and passes on the fixed one (one DECLARE+INIT per binding per
+// iteration, with the iteration's values).
+
+test("trace() reports destructured for-in bindings per iteration", () => {
+  let { events, result } = Iroh.trace(
+    `let seen = [];\n` +
+    `for (let {length: n} in {hello: 1, hi: 2}) { seen.push(n); }\n` +
+    `for (let [c] in {xy: 1}) { seen.push(c); }\n` +
+    `seen.join(",");`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, "5,2,x");
+  let inits = events.filter((e) => e.event === "VAR_INIT" && (e.name === "n" || e.name === "c"));
+  assert.deepEqual(inits.map((e) => e.name), ["n", "n", "c"]);
+  assert.deepEqual(inits.map((e) => e.value), [5, 2, "x"]);
+  let declares = events.filter((e) => e.event === "VAR_DECLARE" && (e.name === "n" || e.name === "c"));
+  assert.deepEqual(declares.map((e) => e.name), ["n", "n", "c"]);
+  assert.ok(events.every((e) => e.name !== "undefined"));
+});
+
+// (2) Nested defaults clobbered the reported VAR_INIT value: a
+// binding keeps ONE fallback slot, and the outer AssignmentPattern
+// overwrote the inner one's, so `let {a: {b = 2} = {}} = {a: {}}`
+// reported b's VAR_INIT as undefined (the outer default applied at
+// the wrong level) even though the program bound b to 2. Bindings
+// now keep a list of guards, one per wrapping default, each
+// applied at the level it guards. Fails on the old dist (b
+// reported undefined) and passes on the fixed one (b reported 2).
+
+test("trace() reports the bound value when defaults nest", () => {
+  let cases = [
+    `let {a: {b = 2} = {}} = {a: {}};`,
+    `let {a: {b = 2} = {}} = {};`,
+    `let {a: {b = 2} = {b: 9}} = {};`,
+    `let {a: {b} = {b: 7}} = {};`,
+  ];
+  let expected = [2, 2, 9, 7];
+  for (let ii = 0; ii < cases.length; ++ii) {
+    let { events, result } = Iroh.trace(cases[ii] + `\nb;`, { events: ["VAR"] });
+    assert.equal(result, expected[ii], cases[ii]);
+    let init = events.find((e) => e.event === "VAR_INIT" && e.name === "b");
+    assert.ok(init, cases[ii]);
+    assert.equal(init.value, expected[ii], cases[ii]);
+  }
+});
+
+// (3) A labeled for-of printed "Assertion failed" to stderr on
+// break/continue: helpers.isStatement omitted ForOfStatement, so
+// processLabels walked past the loop and pinned the label on the
+// body block; resolveBreakFrame then stopped at the BLOCK frame
+// and its isBreakableFrameType assert fired. Fails on the old dist
+// (the assert prints) and passes on the fixed one (silent, and
+// the labelled break/continue still resolve to the loop).
+
+test("trace() of a labeled for-of break/continue prints no assertion", () => {
+  let asserted = [];
+  let origAssert = console.assert;
+  console.assert = (cond, ...rest) => { if (!cond) asserted.push(rest.join(" ")); };
+  try {
+    let brk = Iroh.trace(
+      `let n = 0;\nouter: for (let x of [1, 2, 3]) { if (x === 2) break outer; n += x; }\nn;`
+    );
+    assert.equal(brk.result, 1);
+    let cont = Iroh.trace(
+      `let n = 0;\nouter: for (let x of [1, 2, 3]) { if (x === 2) continue outer; n += x; }\nn;`
+    );
+    assert.equal(cont.result, 4);
+  } finally {
+    console.assert = origAssert;
+  }
+  assert.deepEqual(asserted, []);
+});
+
+// (4) A computed sibling key was evaluated once per synthetic
+// reader: the binding's own VAR_INIT member read and the object
+// rest's exclusion delete each re-evaluated it, on top of the
+// native destructuring. Computed keys are now evaluated once into
+// a per-declaration temp (an extra IIFE argument) shared by every
+// synthetic reader, so a traced run evaluates each key exactly
+// once more than the untraced run — the minimum for a tracer that
+// reports the values. Fails on the old dist (3 calls for one key)
+// and passes on the fixed one (2: native + temp).
+
+test("trace() evaluates each computed destructuring key once for its reported values", () => {
+  let pre =
+    `let calls = 0;\n` +
+    `function k() { calls++; return "a"; }\n`;
+  let one = Iroh.trace(pre + `let {[k()]: a, ...rest} = {a: 1, b: 2};\ncalls;`, { events: ["VAR"] });
+  assert.equal(one.result, 2);
+  let restInit = one.events.find((e) => e.event === "VAR_INIT" && e.name === "rest");
+  assert.ok(restInit);
+  assert.deepEqual(restInit.value, { b: 2 });
+  let two = Iroh.trace(pre + `let {[k()]: a, [k()]: c, ...rest} = {a: 1, b: 2};\ncalls;`, { events: ["VAR"] });
+  assert.equal(two.result, 4);
 });
 
 // Self-scan round 3.1, item 5: safeValue() read `value instanceof
