@@ -37,7 +37,7 @@
 //     when available, else per-region, and `denominator` says which.
 
 import { CATEGORY, reachableCategories } from "./labels";
-import { parse } from "./utils";
+import { parse, withProgramOutputOnStderr, withProgramOutputOnStderrAsync } from "./utils";
 import { classifyWindow } from "./neurons";
 
 export const ANALYZE_DEFAULTS = {
@@ -532,9 +532,17 @@ export function analyze(events, options) {
 // Trace a script and analyze it in one call. Options are trace()'s,
 // plus `analyze` (thresholds / source override — `source` defaults
 // to the code being traced). Returns { events, result, analysis }.
+// Like the async version below, the traced run goes through
+// withProgramOutputOnStderr: the program's own prints are
+// redirected to stderr for the duration, so a library caller's
+// stdout stays theirs (item-6 extension — the async pair got this
+// first; the sync pair was measured leaking the same way).
 export function analyzeTrace(code, options) {
   options = options || {};
-  let out = this.trace(code, options);
+  let iroh = this;
+  let out = withProgramOutputOnStderr(function() {
+    return iroh.trace(code, options);
+  });
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -542,12 +550,18 @@ export function analyzeTrace(code, options) {
 
 // Async version of analyzeTrace(): scripts with top-level await, via
 // traceAsync(). Returns a Promise of { events, result, analysis }.
+// The traced run goes through withProgramOutputOnStderrAsync: the
+// program's own prints are redirected to stderr for the duration,
+// so a library caller's stdout stays theirs (the CLI paths got the
+// same protection in round 3; the library paths are the follow-up).
 export function analyzeTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
-  return iroh.traceAsync(code, options).then(function(out) {
+  return withProgramOutputOnStderrAsync(function() {
+    return iroh.traceAsync(code, options);
+  }).then(function(out) {
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
   });
 }

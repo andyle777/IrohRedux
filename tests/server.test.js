@@ -437,6 +437,93 @@ test("server: a job handed to a poll socket that dies before the write lands is 
   }
 });
 
+// Self-scan round 3.1 follow-up (item 7), closed in the Track A
+// round: a delivery write the kernel accepted reported success even
+// when the node never read the job — the job then sat "waiting"
+// until the job timer failed it with a 504. deliverJob now records
+// a completed write in `unacked`, and the /jobs handler re-offers
+// a still-waiting unacked job when its node polls again (under the
+// poll protocol a node re-polls only after posting a result or
+// after a failed poll/result path, so a fresh poll means the
+// delivery never took effect there). The fake node below models
+// the loss at the application layer — it reads the job, drops it
+// without posting a result, and polls again — which is
+// deterministic, unlike a kernel-level kill. Fails on the old code
+// (the second poll is held, the job timer fires: 504) and passes
+// on the fixed one (the same job is delivered twice and the trace
+// resolves 200).
+test("server: a job whose delivery the node never acts on is re-offered when the node polls again", async (t) => {
+  const NODE_ID = "fake-node-tracka7";
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 3000 });
+  t.after(() => handle.close());
+  let stopped = false;
+  let currentPoll = null;
+  let session = null;
+  let deliveries = [];
+  function postResult(job) {
+    return new Promise((resolve, reject) => {
+      let payload = JSON.stringify({ lease: job.lease, result: { events: [], result: 2 } });
+      let req = http.request(
+        { host: "127.0.0.1", port: handle.port, path: "/jobs/" + job.id + "/result", method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-session": session } },
+        (res) => { res.on("data", () => {}); res.on("end", resolve); }
+      );
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+  }
+  function pollOnce() {
+    if (stopped) return;
+    currentPoll = http.request(
+      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-session": session } },
+      (res) => {
+        let chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          currentPoll = null;
+          if (stopped) return;
+          let parsed = null;
+          try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch (e) { pollOnce(); return; }
+          if (parsed && parsed.job) {
+            deliveries.push(parsed.job.id);
+            // Drop the FIRST delivery without a result — the
+            // kernel-accepted, never-acted-on case. Answer any
+            // redelivery properly.
+            if (deliveries.length === 1) { pollOnce(); return; }
+            postResult(parsed.job).then(() => pollOnce()).catch(() => pollOnce());
+            return;
+          }
+          pollOnce();
+        });
+      }
+    );
+    currentPoll.on("error", () => { currentPoll = null; if (!stopped) pollOnce(); });
+    currentPoll.end();
+  }
+  try {
+    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] });
+    assert.equal(reg.status, 200, JSON.stringify(reg.body).slice(0, 200));
+    session = reg.body.session;
+    pollOnce();
+    await new Promise((r) => setTimeout(r, 250));
+    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+    let outcome = await Promise.race([
+      trace,
+      new Promise((r) => setTimeout(() => r("timeout"), 15000)),
+    ]);
+    assert.notEqual(outcome, "timeout", "the trace never resolved — the unacted delivery was not recovered");
+    assert.equal(outcome.status, 200, JSON.stringify(outcome.body).slice(0, 300));
+    assert.equal(outcome.body.ranOn, NODE_ID);
+    assert.equal(outcome.body.result, 2);
+    assert.equal(deliveries.length, 2, "the same job must be delivered exactly twice: the lost delivery and the re-offer");
+    assert.equal(deliveries[0], deliveries[1], "the re-offer must be the same job, not a new one");
+  } finally {
+    stopped = true;
+    if (currentPoll) { try { currentPoll.destroy(); } catch (e) { /* already gone */ } }
+  }
+});
+
 // Self-scan round 3, bug 9: lib/node.js parseServer split on ":"
 // and required exactly two parts, so --server ::1:8471 and
 // --server [::1]:8471 both threw, even though lib/serve.js accepts

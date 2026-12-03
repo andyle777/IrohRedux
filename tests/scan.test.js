@@ -145,6 +145,88 @@ test("scanTraceAsync and scanModule mirror analyzeTrace's variants", async () =>
   assert.equal(modDoc.summary.findings, 0);
 });
 
+// Self-scan round 3.1 follow-up, closed in the Track A round:
+// scanTraceAsync had the same unguarded in-process run as
+// analyzeTraceAsync — the traced program's prints landed on the
+// library caller's stdout. It now goes through
+// withProgramOutputOnStderrAsync like its sibling. Fails on the
+// old code (both marks captured on stdout) and passes on the
+// fixed one (nothing on stdout, both marks on stderr).
+test("scanTraceAsync keeps the traced program's prints off the caller's stdout", async () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let doc;
+  try {
+    doc = await Iroh.scanTraceAsync(
+      `console.log("MARK_LOG");\n` +
+      `await Promise.resolve(1);\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(doc.summary.language, "javascript");
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+});
+
+// Item-6 extension (Track A follow-on): the sync scanTrace was
+// measured leaking the same two lines as its async sibling — it
+// now goes through withProgramOutputOnStderr (and trace() itself
+// is guarded too). Fails on the old code (both marks captured on
+// stdout) and passes on the fixed one (nothing on stdout, both
+// marks on stderr).
+test("scanTrace keeps the traced program's prints off the caller's stdout", () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let doc;
+  try {
+    doc = Iroh.scanTrace(
+      `console.log("MARK_LOG");\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(doc.summary.language, "javascript");
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+});
+
 test("CLI --scan emits one scan line and no event flood", () => {
   let { proc, lines } = runCli("let s = 0; for (let i = 0; i < 150; i++) { s += i; } s;", ["--scan"]);
   assert.equal(proc.status, 0, proc.stderr);

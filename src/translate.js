@@ -38,6 +38,7 @@
 // import).
 
 import { parse } from "./utils";
+import { runInternals } from "./setup";
 import { runIrohscriptPython, IROHSCRIPT_AST_HELPER, getChildProcessSync, nodeImport } from "./irohscript-bridge";
 
 // ------------------------------------------------------------------
@@ -2006,6 +2007,15 @@ function translateFromJS(iroh, code, to, options) {
   // program ending is not mistaken for a failure. (In a browser
   // there is no process to stub, and a process.exit in the traced
   // code falls through to the evidence-unavailable path.)
+  // The run below uses the internal run machinery (runInternals,
+  // the same path direct.js and synth.js use) rather than
+  // Iroh.trace(): since the item-6 extension, trace() redirects
+  // the traced program's prints to the caller's stderr — right for
+  // a library entry point, wrong here, where the contract is that
+  // evidence output is silenced entirely, on neither stream. The
+  // silencer above must stay the only output layer for this run,
+  // so the run is trace()'s own steps (create, compile, run,
+  // attach events on error, release) without its stream guard.
   let originalLog = iroh.log;
   let stdoutConsoleMethods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
   let originalConsoleMethods = {};
@@ -2031,7 +2041,17 @@ function translateFromJS(iroh, code, to, options) {
     };
   }
   try {
-    events = iroh.trace(code).events;
+    let evidenceRun = runInternals.createTraceRun(iroh, code, {});
+    let evidenceRunner = runInternals.compileRunner(iroh, evidenceRun.stage, false);
+    try {
+      evidenceRunner(iroh);
+    } catch (e) {
+      runInternals.attachTraceEvents(e, evidenceRun.events);
+      runInternals.releaseTraceRun(iroh, evidenceRun);
+      throw e;
+    }
+    runInternals.releaseTraceRun(iroh, evidenceRun);
+    events = evidenceRun.events;
   } catch (e) {
     if (e && e.__iroh_end) {
       events = e.events || [];

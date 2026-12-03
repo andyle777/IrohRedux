@@ -8224,6 +8224,99 @@ var iroh = (function () {
     }
     return out;
   }
+  // Point the caller's stdout routes at stderr for the duration of
+  // a traced run, and hand back a function that restores them — or
+  // null when there is nothing to protect. The CLI has wrapped its
+  // own in-process run paths this way since round 3
+  // (withProgramOutputOnStderr in cli/iroh.js) so its stdout stays a
+  // pure JSONL stream; the library entry points had no equivalent, so
+  // a library caller's stdout took the traced program's prints raw
+  // (round-3.1 follow-up). The swap: every stdout-writing console
+  // method is replaced by the same method of one Console instance
+  // bound to stderr (one shared instance — the stateful partners
+  // time/timeEnd, count/countReset, group/groupEnd must share state),
+  // and process.stdout.write is pointed at stderr too, since a
+  // program writing to stdout directly bypasses console entirely.
+  // Outside Node (the browser bundle) there is no process stdout to
+  // protect, so the run goes ahead unwrapped (null restore). A nested
+  // swap captures the outer swap's state as its originals, so
+  // restoring the inner one hands control back to the outer, which
+  // restores the true originals when it finishes.
+  function swapProgramOutputToStderr() {
+    if (
+      typeof process === "undefined" || !process.stdout ||
+      typeof process.stdout.write !== "function" ||
+      !process.stderr || typeof process.stderr.write !== "function" ||
+      typeof console === "undefined" || typeof console.Console !== "function"
+    ) {
+      return null;
+    }
+    var stderrConsole = null;
+    try {
+      stderrConsole = new console.Console({ stdout: process.stderr, stderr: process.stderr });
+    } catch (e) {
+      return null;
+    }
+    var methods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+    var originals = {};
+    for (var ii = 0; ii < methods.length; ++ii) {
+      var m = methods[ii];
+      if (typeof console[m] === "function" && typeof stderrConsole[m] === "function") {
+        originals[m] = console[m];
+        console[m] = stderrConsole[m].bind(stderrConsole);
+      }
+    }
+    var origWrite = process.stdout.write;
+    process.stdout.write = function(chunk, encoding, callback) {
+      if (typeof encoding === "function") {
+        callback = encoding;
+        encoding = undefined;
+      }
+      return process.stderr.write(chunk, encoding, callback);
+    };
+    return function restore() {
+      for (var ii = 0; ii < methods.length; ++ii) {
+        var m = methods[ii];
+        if (originals[m]) { console[m] = originals[m]; }
+      }
+      process.stdout.write = origWrite;
+    };
+  }
+
+  // Run a synchronous traced program with its stdout pointed at
+  // stderr, restoring everything when it returns or throws. The sync
+  // counterpart of withProgramOutputOnStderrAsync below; used by the
+  // sync library entry points (analyzeTrace, scanTrace, trace).
+  function withProgramOutputOnStderr(fn) {
+    var restore = swapProgramOutputToStderr();
+    if (!restore) { return fn(); }
+    try {
+      return fn();
+    } finally {
+      restore();
+    }
+  }
+
+  // Run an async traced program with its stdout pointed at stderr,
+  // and restore everything when it settles — on success and on
+  // rejection alike. Used by the async library entry points
+  // (analyzeTraceAsync, scanTraceAsync, traceAsync).
+  function withProgramOutputOnStderrAsync(fn) {
+    var restore = swapProgramOutputToStderr();
+    if (!restore) { return fn(); }
+    var out;
+    try {
+      out = fn();
+    } catch (e) {
+      restore();
+      throw e;
+    }
+    return Promise.resolve(out).then(
+      function(value) { restore(); return value; },
+      function(err) { restore(); throw err; }
+    );
+  }
+
   // Turn one RuntimeEvent into a plain, JSON-safe object:
   // { type: "event", event: "FUNCTION_CALL", category: "CALL",
   //   trigger: "before", hash, indent, ...event fields }.
@@ -8262,7 +8355,9 @@ var iroh = (function () {
     resetPatchCounters: resetPatchCounters,
     safeValue: safeValue,
     uBranchHash: uBranchHash,
-    uid: uid
+    uid: uid,
+    withProgramOutputOnStderr: withProgramOutputOnStderr,
+    withProgramOutputOnStderrAsync: withProgramOutputOnStderrAsync
   });
 
   // AST walker module for ESTree compatible trees
@@ -8637,6 +8732,7 @@ var iroh = (function () {
       type === "ExpressionStatement" ||
       type === "ForInStatement" ||
       type === "ForStatement" ||
+      type === "ForOfStatement" ||
       type === "IfStatement" ||
       type === "LabeledStatement" ||
       type === "ReturnStatement" ||
@@ -9509,7 +9605,7 @@ var iroh = (function () {
     };
   }
 
-  // One DECLARE+INIT pair per destructured for-of binding, as
+  // One DECLARE+INIT pair per destructured loop binding, as
   // ExpressionStatements to run at the top of each iteration. The
   // language already destructures the iteration value into the
   // bindings, so each INIT's value is just the bound identifier — no
@@ -9517,7 +9613,7 @@ var iroh = (function () {
   // body in a fresh block (rather than unshifting them into it) so a
   // body block that redeclares a bound name (`{ let a = …; }`) does
   // not put the INIT read in that declaration's TDZ.
-  function forOfDestructuringInits(patcher, ihash, declClone, bindings) {
+  function loopDestructuringInits(patcher, ihash, declClone, bindings) {
     var stmts = [];
     for (var bi = 0; bi < bindings.length; ++bi) {
       var binding = bindings[bi];
@@ -9541,34 +9637,59 @@ var iroh = (function () {
     return stmts;
   }
 
+  // If a computed pattern key should be evaluated once into a temp
+  // for this declaration, return the temp Identifier for it (the
+  // caller evaluates the registered key expressions once, as extra
+  // arguments of the declaration IIFE — see VariableDeclaration);
+  // otherwise return the key unchanged. Literal keys have no side
+  // effects and are never temped. The same key node always maps to
+  // the same temp, so a key shared by a binding's member step and an
+  // object rest's exclusion list is still evaluated only once.
+  // `keyTemps` is { list: [{ name, key }], byNode: Map } or null
+  // (loop heads pass null: their bindings read the bound identifier
+  // directly and never build value expressions from the steps).
+  function tempifyPatternKey(key, computed, keyTemps) {
+    if (!computed || !keyTemps || key.type === "Literal") { return key; }
+    if (keyTemps.byNode.has(key)) { return keyTemps.byNode.get(key); }
+    var name = "$$irohKey" + uid();
+    var ident = { magic: true, type: "Identifier", name: name };
+    keyTemps.byNode.set(key, ident);
+    keyTemps.list.push({ name: name, key: key });
+    return ident;
+  }
+
   // Collect the identifiers bound by a destructuring pattern. `base`
   // is the member steps from the destructured value to the value this
   // pattern destructures. Each entry is
-  // { name, steps, fallback, fallbackAfter, rest, index }:
+  // { name, steps, guards, rest, index }:
   // - steps: [{ key, computed }] member steps from the temp holding
   //   the whole init value (`{a: {b}}` gives b the steps [a, b]).
-  // - fallback / fallbackAfter: an AssignmentPattern default — the
-  //   value is `(base-so-far ?? fallback)` once `fallbackAfter` steps
-  //   have been applied, then the remaining steps apply on top, so a
-  //   nested default (`{a: {b} = {}}`) guards the right level instead
-  //   of reading through undefined.
+  // - guards: [{ value, after }] — one per AssignmentPattern default
+  //   wrapping the binding, outermost last. The value is
+  //   `(base-so-far ?? value)` once `after` steps have been applied,
+  //   then the remaining steps apply on top, so nested defaults
+  //   (`{a: {b = 2} = {}}`) each guard their own level instead of
+  //   the outer default overwriting the inner one (the round-3.1
+  //   follow-up: a single fallback slot let the outer Assignment-
+  //   Pattern clobber the inner, and the reported VAR_INIT value
+  //   came out as the outer default — or undefined — instead of
+  //   the value the binding actually received).
   // - rest: "array" (`...r` in an ArrayPattern, value `base.slice(i)`)
   //   or "object" (`...r` in an ObjectPattern, value a copy of `base`
   //   with the sibling keys deleted — see objectRestValue). An object
   //   rest binding also carries `excluded`, the sibling keys at its
   //   level as [{ key, computed }] (the key, not the bound name:
   //   `{a: b, ...r}` excludes `a`).
-  function collectPatternBindings(pattern, base, out) {
+  function collectPatternBindings(pattern, base, out, keyTemps) {
     if (pattern.type === "Identifier") {
-      out.push({ name: pattern.name, steps: base, fallback: null, fallbackAfter: -1, rest: null, index: 0 });
+      out.push({ name: pattern.name, steps: base, guards: [], rest: null, index: 0 });
       return;
     }
     if (pattern.type === "AssignmentPattern") {
       var before = out.length;
-      collectPatternBindings(pattern.left, base, out);
+      collectPatternBindings(pattern.left, base, out, keyTemps);
       for (var ii = before; ii < out.length; ++ii) {
-        out[ii].fallback = pattern.right;
-        out[ii].fallbackAfter = base.length;
+        out[ii].guards.push({ value: pattern.right, after: base.length });
       }
       return;
     }
@@ -9584,18 +9705,18 @@ var iroh = (function () {
               var sibling = pattern.properties[jj];
               if (sibling.type === "RestElement") { continue; }
               var computed = !!sibling.computed || sibling.key.type !== "Identifier";
-              excluded.push({ key: sibling.key, computed: computed });
+              excluded.push({ key: tempifyPatternKey(sibling.key, computed, keyTemps), computed: computed });
             }
-            out.push({ name: prop.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "object", index: 0, excluded: excluded });
+            out.push({ name: prop.argument.name, steps: base, guards: [], rest: "object", index: 0, excluded: excluded });
           } else {
-            collectPatternBindings(prop.argument, base, out);
+            collectPatternBindings(prop.argument, base, out, keyTemps);
           }
           continue;
         }
         // A Literal key (`{"a-b": v}`) or a computed key needs a
         // computed member access; a plain Identifier key is a dot read.
         var computed$1 = !!prop.computed || prop.key.type !== "Identifier";
-        collectPatternBindings(prop.value, base.concat([{ key: prop.key, computed: computed$1 }]), out);
+        collectPatternBindings(prop.value, base.concat([{ key: tempifyPatternKey(prop.key, computed$1, keyTemps), computed: computed$1 }]), out, keyTemps);
       }
       return;
     }
@@ -9605,16 +9726,16 @@ var iroh = (function () {
         if (el === null) { continue; } // hole
         if (el.type === "RestElement") {
           if (el.argument.type === "Identifier") {
-            out.push({ name: el.argument.name, steps: base, fallback: null, fallbackAfter: -1, rest: "array", index: ii$2 });
+            out.push({ name: el.argument.name, steps: base, guards: [], rest: "array", index: ii$2 });
           } else {
-            collectPatternBindings(el.argument, base, out);
+            collectPatternBindings(el.argument, base, out, keyTemps);
           }
           continue;
         }
         collectPatternBindings(el, base.concat([{
           key: { magic: true, type: "Literal", value: ii$2 },
           computed: true
-        }]), out);
+        }]), out, keyTemps);
       }
       return;
     }
@@ -9622,13 +9743,29 @@ var iroh = (function () {
 
   // The value expression for one collected binding, read off the temp
   // identifier `tmp` holding the whole init value: `tmp` plus the
-  // member steps, with any AssignmentPattern default applied at the
-  // level it guards.
+  // member steps, with each AssignmentPattern default (binding.guards)
+  // applied at the level it guards — a guard with `after: k` wraps
+  // the expression once k steps have been read, and a guard with
+  // `after: 0` wraps the whole value, as before.
   function patternBaseValue(tmp, binding) {
     var expr = {
       magic: true,
       type: "Identifier",
       name: tmp
+    };
+    var guards = binding.guards || [];
+    var applyGuards = function(count) {
+      for (var gi = 0; gi < guards.length; ++gi) {
+        if (guards[gi].after === count) {
+          expr = {
+            magic: true,
+            type: "LogicalExpression",
+            operator: "??",
+            left: expr,
+            right: guards[gi].value
+          };
+        }
+      }
     };
     for (var ii = 0; ii < binding.steps.length; ++ii) {
       var step = binding.steps[ii];
@@ -9639,25 +9776,9 @@ var iroh = (function () {
         property: step.key,
         computed: step.computed
       };
-      if (binding.fallback !== null && binding.fallbackAfter === ii + 1) {
-        expr = {
-          magic: true,
-          type: "LogicalExpression",
-          operator: "??",
-          left: expr,
-          right: binding.fallback
-        };
-      }
+      applyGuards(ii + 1);
     }
-    if (binding.fallback !== null && binding.fallbackAfter === 0) {
-      expr = {
-        magic: true,
-        type: "LogicalExpression",
-        operator: "??",
-        left: expr,
-        right: binding.fallback
-      };
-    }
+    applyGuards(0);
     return expr;
   }
 
@@ -9667,12 +9788,13 @@ var iroh = (function () {
   // ((o) => { var r = {...o}; delete r.k; ...; return r; })(base).
   // Spread copies own enumerable string and symbol keys, like rest
   // itself; the keys are deleted off the fresh copy, so deleting
-  // always succeeds. Two known gaps vs the real destructuring: a
-  // computed sibling key is evaluated a second time by the `delete`
-  // (the real destructuring evaluates it once), and a throwing getter
+  // always succeeds. Computed sibling keys arrive here as the shared
+  // per-declaration temps (see tempifyPatternKey), so the `delete`
+  // reads a temp instead of evaluating the key a second time. One
+  // known gap vs the real destructuring remains: a throwing getter
   // on an excluded key is read by the spread where the real
-  // destructuring never reads it — both only matter for programs
-  // whose keys or getters have side effects.
+  // destructuring never reads it — only matters for programs whose
+  // getters have side effects.
   function objectRestValue(tmp, binding) {
     var base = patternBaseValue(tmp, binding);
     var src = "$$irohRestSrc" + uid();
@@ -9827,12 +9949,18 @@ var iroh = (function () {
       // of an arrow IIFE whose parameter holds it, and each binding's
       // INIT reads its member off that parameter. The IIFE returns the
       // parameter, so the declaration still destructures the RHS value.
-      // (A `for (let {a} of …)` declarator has no init to wrap, so it
-      // is handled separately in STAGE1.ForOfStatement; `let {} = x`
-      // binds nothing and is left unwrapped.)
+      // (A `for (let {a} of …)` / `for (let {a} in …)` declarator has
+      // no init to wrap, so it is handled separately in the loop
+      // handlers below; `let {} = x` binds nothing and is left
+      // unwrapped.)
       if ((decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") && init !== null) {
         var bindings = [];
-        collectPatternBindings(decl.id, [], bindings);
+        // Computed pattern keys are registered as temps so each is
+        // evaluated exactly once — as an extra IIFE argument below —
+        // and shared by every synthetic reader (the binding's own
+        // member step and any object rest's exclusion delete).
+        var keyTemps = { list: [], byNode: new Map() };
+        collectPatternBindings(decl.id, [], bindings, keyTemps);
         if (bindings.length === 0) { continue; }
         var tmp = "$$irohDestr" + uid();
         var seq = [];
@@ -9852,6 +9980,26 @@ var iroh = (function () {
           type: "Identifier",
           name: tmp
         });
+        var iifeParams = [{
+          magic: true,
+          type: "Identifier",
+          name: tmp
+        }];
+        var iifeArgs = [init];
+        for (var ki = 0; ki < keyTemps.list.length; ++ki) {
+          iifeParams.push({
+            magic: true,
+            type: "Identifier",
+            name: keyTemps.list[ki].name
+          });
+          // Clone the key out of the user AST and magic the whole
+          // clone: the synthetic copy is evaluated for its value
+          // only and must not be re-instrumented by later stages
+          // (the same treatment objectRestValue gives its keys).
+          var keyClone = cloneNode(keyTemps.list[ki].key);
+          deepMagicPatch(keyClone);
+          iifeArgs.push(keyClone);
+        }
         decl.init = {
           magic: true,
           type: "CallExpression",
@@ -9859,11 +10007,7 @@ var iroh = (function () {
             magic: true,
             type: "ArrowFunctionExpression",
             id: null,
-            params: [{
-              magic: true,
-              type: "Identifier",
-              name: tmp
-            }],
+            params: iifeParams,
             body: {
               magic: true,
               type: "SequenceExpression",
@@ -9873,7 +10017,7 @@ var iroh = (function () {
             async: false,
             expression: true
           },
-          arguments: [init]
+          arguments: iifeArgs
         };
         continue;
       }
@@ -10299,64 +10443,71 @@ var iroh = (function () {
     patcher.popScope();
   };
 
+  // Destructured loop-head bindings (`for (let {a} of …)`,
+  // `for (let [x] in …)`): the loop head is marked magic in the
+  // handlers below and never reaches VariableDeclaration, so without
+  // this no VAR_DECLARE fires at all — not even the Fix C path, which
+  // needs an init to wrap. Collect the bindings first (before the
+  // head is marked magic, so the node links are clean); the caller
+  // emits one DECLARE+INIT per binding per iteration around the
+  // body. Returns null when the head binds no pattern identifiers.
+  function loopHeadBindings(node, patcher) {
+    var left = node.left;
+    if (!left || left.type !== "VariableDeclaration" || left.declarations.length !== 1) { return null; }
+    var decl = left.declarations[0];
+    if (decl.id.type !== "ObjectPattern" && decl.id.type !== "ArrayPattern") { return null; }
+    var found = [];
+    collectPatternBindings(decl.id, [], found);
+    if (found.length === 0) { return null; }
+    var ihash = uBranchHash();
+    patcher.nodes[ihash] = {
+      hash: ihash,
+      node: cloneNode(left)
+    };
+    return { bindings: found, ihash: ihash, declClone: cloneNode(decl) };
+  }
+
+  // Wrap a loop body with the per-iteration DECLARE+INIT statements
+  // for a destructured head collected by loopHeadBindings. A bare
+  // function declaration as the loop body cannot be wrapped in a
+  // block without changing its scoping (Annex B), so that corner
+  // keeps the old behaviour — no VAR events — instead of silently
+  // changing what the program means.
+  function wrapLoopBodyWithInits(node, patcher, head) {
+    if (head === null) { return; }
+    if (node.body.type === "FunctionDeclaration") { return; }
+    var stmts = loopDestructuringInits(patcher, head.ihash, head.declClone, head.bindings);
+    stmts.push(node.body);
+    node.body = {
+      magic: true,
+      type: "BlockStatement",
+      body: stmts
+    };
+  }
+
   STAGE1.ForInStatement = function(node, patcher) {
+    // Same destructuring handling as for-of (round 3.1 follow-up:
+    // for-in heads were walked past in silence, so
+    // `for (let {a} in …)` emitted no VAR events at all).
+    var head = loopHeadBindings(node, patcher);
     node.left.magic = true;
     patcher.pushScope(node);
     patcher.walk(node.left, patcher, patcher.stage);
     patcher.walk(node.right, patcher, patcher.stage);
     patcher.walk(node.body, patcher, patcher.stage);
     patcher.popScope();
+    wrapLoopBodyWithInits(node, patcher, head);
   };
 
   STAGE1.ForOfStatement = function(node, patcher) {
-    // Destructured for-of bindings (`for (let {a} of …)`): the loop
-    // head is marked magic below and never reaches
-    // VariableDeclaration, so without this no VAR_DECLARE fires at
-    // all — not even the Fix C path, which needs an init to wrap.
-    // Collect the bindings first (before the head is marked magic, so
-    // the node links are clean) and emit one DECLARE+INIT per binding
-    // per iteration around the body, below.
-    var left = node.left;
-    var bindings = null;
-    var ihash = 0;
-    var declClone = null;
-    if (left && left.type === "VariableDeclaration" && left.declarations.length === 1) {
-      var decl = left.declarations[0];
-      if (decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") {
-        var found = [];
-        collectPatternBindings(decl.id, [], found);
-        if (found.length > 0) {
-          bindings = found;
-          ihash = uBranchHash();
-          declClone = cloneNode(decl);
-          patcher.nodes[ihash] = {
-            hash: ihash,
-            node: cloneNode(left)
-          };
-        }
-      }
-    }
+    var head = loopHeadBindings(node, patcher);
     node.left.magic = true;
     patcher.pushScope(node);
     patcher.walk(node.left, patcher, patcher.stage);
     patcher.walk(node.right, patcher, patcher.stage);
     patcher.walk(node.body, patcher, patcher.stage);
     patcher.popScope();
-    if (bindings !== null) {
-      // A bare function declaration as the loop body cannot be wrapped
-      // in a block without changing its scoping (Annex B), so that
-      // corner keeps the old behaviour — no VAR events — instead of
-      // silently changing what the program means.
-      if (node.body.type !== "FunctionDeclaration") {
-        var stmts = forOfDestructuringInits(patcher, ihash, declClone, bindings);
-        stmts.push(node.body);
-        node.body = {
-          magic: true,
-          type: "BlockStatement",
-          body: stmts
-        };
-      }
-    }
+    wrapLoopBodyWithInits(node, patcher, head);
   };
 
   STAGE1.WhileStatement = function(node, patcher) {
@@ -14893,23 +15044,31 @@ var iroh = (function () {
   // A parse error throws before running; a runtime error throws with the
   // events that fired before it attached as error.events. Top-level
   // await and modules are rejected with a pointer at traceAsync() /
-  // traceModule() instead of a bare SyntaxError.
+  // traceModule() instead of a bare SyntaxError. The run itself goes
+  // through withProgramOutputOnStderr: the traced program's prints
+  // are redirected to stderr while it runs, so a library caller's
+  // stdout stays theirs (item-6 extension — the analyze/scan entry
+  // points got this guard first; the primitive was measured leaking
+  // the same way).
   function trace(code, options) {
     options = options || {};
     if (options.stageOptions && options.stageOptions.sourceType === "module") {
       throw new Error("Iroh.trace() cannot run modules — use Iroh.traceModule()");
     }
-    var run = createTraceRun(this, code, options);
-    var runner = compileRunner(this, run.stage, false);
+    var iroh = this;
+    var run = createTraceRun(iroh, code, options);
+    var runner = compileRunner(iroh, run.stage, false);
     var result;
     try {
-      result = runner(this);
+      result = withProgramOutputOnStderr(function() {
+        return runner(iroh);
+      });
     } catch (e) {
       attachTraceEvents(e, run.events);
-      releaseTraceRun(this, run);
+      releaseTraceRun(iroh, run);
       throw e;
     }
-    releaseTraceRun(this, run);
+    releaseTraceRun(iroh, run);
     return { events: run.events, result: result };
   }
   // Release a trace run's Stage after the run has settled: detach its
@@ -14957,7 +15116,11 @@ var iroh = (function () {
   // wrapper in compileRunner. The returned `result` is the awaited value.
   // Written as a plain Promise chain (no async/await syntax) because the
   // browser bundle is transpiled by buble, which cannot compile async
-  // functions.
+  // functions. The run goes through withProgramOutputOnStderrAsync: the
+  // traced program's prints are redirected to stderr from the first
+  // step until the run settles — async continuations included — so a
+  // library caller's stdout stays theirs (item-6 extension, same
+  // treatment as the sync trace() above).
   function traceAsync(code, options) {
     options = options || {};
     if (options.stageOptions && options.stageOptions.sourceType === "module") {
@@ -14971,46 +15134,48 @@ var iroh = (function () {
     // parse errors) — but traceAsync() returns a promise, so a sync
     // throw would escape assert.rejects and any .catch on the caller.
     // Reject instead.
+    var iroh = this;
     var run;
     try {
-      run = createTraceRun(this, code, Object.assign({}, options, {
+      run = createTraceRun(iroh, code, Object.assign({}, options, {
         stageOptions: stageOptions,
       }));
     } catch (e) {
       return Promise.reject(e);
     }
-    var runner = compileRunner(this, run.stage, true);
-    var result;
-    try {
-      result = runner(this);
-    } catch (e$1) {
-      attachTraceEvents(e$1, run.events);
-      releaseTraceRun(this, run);
-      throw e$1;
-    }
-    var out = { events: run.events, result: result };
-    if (result && typeof result.then === "function") {
-      // The run is not over until the promise settles: async
-      // continuations may still fire events. Release only then.
-      var iroh = this;
-      return result.then(
-        function (value) {
-          out.result = value;
-          releaseTraceRun(iroh, run);
-          return out;
-        },
-        // Like the sync path, an async failure carries the events that
-        // fired before it — otherwise the trace of a rejected program is
-        // lost entirely.
-        function (err) {
-          attachTraceEvents(err, out.events);
-          releaseTraceRun(iroh, run);
-          throw err;
-        }
-      );
-    }
-    releaseTraceRun(this, run);
-    return Promise.resolve(out);
+    var runner = compileRunner(iroh, run.stage, true);
+    return withProgramOutputOnStderrAsync(function() {
+      var result;
+      try {
+        result = runner(iroh);
+      } catch (e) {
+        attachTraceEvents(e, run.events);
+        releaseTraceRun(iroh, run);
+        throw e;
+      }
+      var out = { events: run.events, result: result };
+      if (result && typeof result.then === "function") {
+        // The run is not over until the promise settles: async
+        // continuations may still fire events. Release only then.
+        return result.then(
+          function(value) {
+            out.result = value;
+            releaseTraceRun(iroh, run);
+            return out;
+          },
+          // Like the sync path, an async failure carries the events that
+          // fired before it — otherwise the trace of a rejected program is
+          // lost entirely.
+          function(err) {
+            attachTraceEvents(err, out.events);
+            releaseTraceRun(iroh, run);
+            throw err;
+          }
+        );
+      }
+      releaseTraceRun(iroh, run);
+      return out;
+    });
   }
   // Whether this is Node.js. `process.versions.node` is the check — the
   // cfg.js IS_NODE flag (module/require) is false in the ESM dist, so it
@@ -16515,9 +16680,17 @@ var iroh = (function () {
   // Trace a script and analyze it in one call. Options are trace()'s,
   // plus `analyze` (thresholds / source override — `source` defaults
   // to the code being traced). Returns { events, result, analysis }.
+  // Like the async version below, the traced run goes through
+  // withProgramOutputOnStderr: the program's own prints are
+  // redirected to stderr for the duration, so a library caller's
+  // stdout stays theirs (item-6 extension — the async pair got this
+  // first; the sync pair was measured leaking the same way).
   function analyzeTrace(code, options) {
     options = options || {};
-    var out = this.trace(code, options);
+    var iroh = this;
+    var out = withProgramOutputOnStderr(function() {
+      return iroh.trace(code, options);
+    });
     var analyzeOptions = options.analyze || {};
     if (analyzeOptions.source === void 0) { analyzeOptions.source = code; }
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -16525,12 +16698,18 @@ var iroh = (function () {
 
   // Async version of analyzeTrace(): scripts with top-level await, via
   // traceAsync(). Returns a Promise of { events, result, analysis }.
+  // The traced run goes through withProgramOutputOnStderrAsync: the
+  // program's own prints are redirected to stderr for the duration,
+  // so a library caller's stdout stays theirs (the CLI paths got the
+  // same protection in round 3; the library paths are the follow-up).
   function analyzeTraceAsync(code, options) {
     options = options || {};
     var iroh = this;
     var analyzeOptions = options.analyze || {};
     if (analyzeOptions.source === void 0) { analyzeOptions.source = code; }
-    return iroh.traceAsync(code, options).then(function(out) {
+    return withProgramOutputOnStderrAsync(function() {
+      return iroh.traceAsync(code, options);
+    }).then(function(out) {
       return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
     });
   }
@@ -16792,10 +16971,17 @@ var iroh = (function () {
   // Scan a JS script: trace it, then scan the events. Options are
   // trace()'s, plus `analyze` (thresholds / source override — `source`
   // defaults to the code), `language` (default "javascript"),
-  // `maxFindings` and `includeEvents`.
+  // `maxFindings` and `includeEvents`. Like scanTraceAsync below,
+  // the traced run goes through withProgramOutputOnStderr so the
+  // traced program's prints land on stderr, not the library caller's
+  // stdout (item-6 extension — the sync pair was measured leaking
+  // the same way as the async pair did before its fix).
   function scanTrace(code, options) {
     options = options || {};
-    var out = this.trace(code, options);
+    var iroh = this;
+    var out = withProgramOutputOnStderr(function() {
+      return iroh.trace(code, options);
+    });
     // Copy: scanOptions defaults (source, language) are written onto this
     // object, and aliasing the caller's options.analyze would mutate
     // their object as a side effect of scanning.
@@ -16812,7 +16998,10 @@ var iroh = (function () {
   }
 
   // Async version of scanTrace(): scripts with top-level await, via
-  // traceAsync(). Returns a Promise of the scan document.
+  // traceAsync(). Returns a Promise of the scan document. Like
+  // analyzeTraceAsync, the traced run goes through
+  // withProgramOutputOnStderrAsync so the traced program's prints
+  // land on stderr, not the library caller's stdout.
   function scanTraceAsync(code, options) {
     options = options || {};
     var iroh = this;
@@ -16825,7 +17014,9 @@ var iroh = (function () {
     if (options.includeEvents !== void 0 && scanOptions.includeEvents === void 0) {
       scanOptions.includeEvents = options.includeEvents;
     }
-    return iroh.traceAsync(code, options).then(function(out) {
+    return withProgramOutputOnStderrAsync(function() {
+      return iroh.traceAsync(code, options);
+    }).then(function(out) {
       return scan(out.events, scanOptions);
     });
   }
@@ -21315,6 +21506,15 @@ var iroh = (function () {
     // program ending is not mistaken for a failure. (In a browser
     // there is no process to stub, and a process.exit in the traced
     // code falls through to the evidence-unavailable path.)
+    // The run below uses the internal run machinery (runInternals,
+    // the same path direct.js and synth.js use) rather than
+    // Iroh.trace(): since the item-6 extension, trace() redirects
+    // the traced program's prints to the caller's stderr — right for
+    // a library entry point, wrong here, where the contract is that
+    // evidence output is silenced entirely, on neither stream. The
+    // silencer above must stay the only output layer for this run,
+    // so the run is trace()'s own steps (create, compile, run,
+    // attach events on error, release) without its stream guard.
     var originalLog = iroh.log;
     var stdoutConsoleMethods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
     var originalConsoleMethods = {};
@@ -21340,13 +21540,23 @@ var iroh = (function () {
       };
     }
     try {
-      events = iroh.trace(code).events;
-    } catch (e$1) {
-      if (e$1 && e$1.__iroh_end) {
-        events = e$1.events || [];
+      var evidenceRun = runInternals.createTraceRun(iroh, code, {});
+      var evidenceRunner = runInternals.compileRunner(iroh, evidenceRun.stage, false);
+      try {
+        evidenceRunner(iroh);
+      } catch (e$1) {
+        runInternals.attachTraceEvents(e$1, evidenceRun.events);
+        runInternals.releaseTraceRun(iroh, evidenceRun);
+        throw e$1;
+      }
+      runInternals.releaseTraceRun(iroh, evidenceRun);
+      events = evidenceRun.events;
+    } catch (e$2) {
+      if (e$2 && e$2.__iroh_end) {
+        events = e$2.events || [];
       } else {
         report.notes.push(
-          "Dynamic trace evidence unavailable (" + (e$1.message || String(e$1)) + "); types come from static inference or hints only."
+          "Dynamic trace evidence unavailable (" + (e$2.message || String(e$2)) + "); types come from static inference or hints only."
         );
       }
     } finally {

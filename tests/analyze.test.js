@@ -300,6 +300,90 @@ test("analyzeTraceAsync handles top-level await", async () => {
   assert.ok(out.analysis.scores.coverage.total > 0);
 });
 
+// Self-scan round 3.1 follow-up, closed in the Track A round: the
+// library-level analyzeTraceAsync ran the traced program in-process
+// with no stdout redirect, so a caller's stdout took the program's
+// prints raw (the CLI paths got this protection in round 3). The
+// run now goes through withProgramOutputOnStderrAsync: program
+// output lands on stderr for the duration — including across
+// awaits — and the caller's streams are restored afterwards.
+// Fails on the old code (both marks captured on stdout) and passes
+// on the fixed one (nothing on stdout, both marks on stderr).
+test("analyzeTraceAsync keeps the traced program's prints off the caller's stdout", async () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let out;
+  try {
+    out = await Iroh.analyzeTraceAsync(
+      `console.log("MARK_LOG");\n` +
+      `await Promise.resolve(1);\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(out.result, 42);
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+});
+
+// Item-6 extension (Track A follow-on): the sync analyzeTrace was
+// measured leaking the same two lines as its async sibling — it now
+// goes through withProgramOutputOnStderr (and trace() itself is
+// guarded too). Fails on the old code (both marks captured on
+// stdout) and passes on the fixed one (nothing on stdout, both
+// marks on stderr).
+test("analyzeTrace keeps the traced program's prints off the caller's stdout", () => {
+  let origOut = process.stdout.write;
+  let origErr = process.stderr.write;
+  let outSeen = [];
+  let errSeen = [];
+  process.stdout.write = function (chunk, enc, cb) {
+    outSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  process.stderr.write = function (chunk, enc, cb) {
+    errSeen.push(String(chunk));
+    if (typeof enc === "function") enc();
+    if (typeof cb === "function") cb();
+    return true;
+  };
+  let out;
+  try {
+    out = Iroh.analyzeTrace(
+      `console.log("MARK_LOG");\n` +
+      `process.stdout.write("MARK_RAW\\n");\n` +
+      `42;`
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  assert.equal(out.result, 42);
+  assert.ok(!outSeen.join("").includes("MARK_"), "nothing the program printed may reach the caller's stdout, got: " + outSeen.join("").slice(0, 200));
+  assert.ok(errSeen.join("").includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(errSeen.join("").includes("MARK_RAW"), "direct stdout.write goes to stderr");
+});
+
 test("analyzeModule analyzes a module", async () => {
   let out = await Iroh.analyzeModule("export const x = 1; export function f() { return 2; }");
   assert.equal(out.result.x, 1);

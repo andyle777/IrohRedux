@@ -153,6 +153,99 @@ export function safeValue(value, depth, seen, owner) {
   return out;
 };
 
+// Point the caller's stdout routes at stderr for the duration of
+// a traced run, and hand back a function that restores them — or
+// null when there is nothing to protect. The CLI has wrapped its
+// own in-process run paths this way since round 3
+// (withProgramOutputOnStderr in cli/iroh.js) so its stdout stays a
+// pure JSONL stream; the library entry points had no equivalent, so
+// a library caller's stdout took the traced program's prints raw
+// (round-3.1 follow-up). The swap: every stdout-writing console
+// method is replaced by the same method of one Console instance
+// bound to stderr (one shared instance — the stateful partners
+// time/timeEnd, count/countReset, group/groupEnd must share state),
+// and process.stdout.write is pointed at stderr too, since a
+// program writing to stdout directly bypasses console entirely.
+// Outside Node (the browser bundle) there is no process stdout to
+// protect, so the run goes ahead unwrapped (null restore). A nested
+// swap captures the outer swap's state as its originals, so
+// restoring the inner one hands control back to the outer, which
+// restores the true originals when it finishes.
+function swapProgramOutputToStderr() {
+  if (
+    typeof process === "undefined" || !process.stdout ||
+    typeof process.stdout.write !== "function" ||
+    !process.stderr || typeof process.stderr.write !== "function" ||
+    typeof console === "undefined" || typeof console.Console !== "function"
+  ) {
+    return null;
+  }
+  let stderrConsole = null;
+  try {
+    stderrConsole = new console.Console({ stdout: process.stderr, stderr: process.stderr });
+  } catch (e) {
+    return null;
+  }
+  let methods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+  let originals = {};
+  for (let ii = 0; ii < methods.length; ++ii) {
+    let m = methods[ii];
+    if (typeof console[m] === "function" && typeof stderrConsole[m] === "function") {
+      originals[m] = console[m];
+      console[m] = stderrConsole[m].bind(stderrConsole);
+    }
+  }
+  let origWrite = process.stdout.write;
+  process.stdout.write = function(chunk, encoding, callback) {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    return process.stderr.write(chunk, encoding, callback);
+  };
+  return function restore() {
+    for (let ii = 0; ii < methods.length; ++ii) {
+      let m = methods[ii];
+      if (originals[m]) console[m] = originals[m];
+    }
+    process.stdout.write = origWrite;
+  };
+}
+
+// Run a synchronous traced program with its stdout pointed at
+// stderr, restoring everything when it returns or throws. The sync
+// counterpart of withProgramOutputOnStderrAsync below; used by the
+// sync library entry points (analyzeTrace, scanTrace, trace).
+export function withProgramOutputOnStderr(fn) {
+  let restore = swapProgramOutputToStderr();
+  if (!restore) return fn();
+  try {
+    return fn();
+  } finally {
+    restore();
+  }
+}
+
+// Run an async traced program with its stdout pointed at stderr,
+// and restore everything when it settles — on success and on
+// rejection alike. Used by the async library entry points
+// (analyzeTraceAsync, scanTraceAsync, traceAsync).
+export function withProgramOutputOnStderrAsync(fn) {
+  let restore = swapProgramOutputToStderr();
+  if (!restore) return fn();
+  let out;
+  try {
+    out = fn();
+  } catch (e) {
+    restore();
+    throw e;
+  }
+  return Promise.resolve(out).then(
+    function(value) { restore(); return value; },
+    function(err) { restore(); throw err; }
+  );
+}
+
 // Turn one RuntimeEvent into a plain, JSON-safe object:
 // { type: "event", event: "FUNCTION_CALL", category: "CALL",
 //   trigger: "before", hash, indent, ...event fields }.

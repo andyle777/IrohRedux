@@ -267,6 +267,20 @@ async function withProgramOutputOnStderr(fn) {
     }
     return process.stderr.write(chunk, encoding, callback);
   };
+  // fs.writeSync(1, …) / fs.write(1, …) bypass BOTH swaps above:
+  // they write to the raw descriptor, never touching
+  // process.stdout.write (a module program can reach them through
+  // its imports — the round-3.1 follow-up). Rewrite an fd-1 first
+  // argument to fd 2 for the run, the same swap-and-restore shape
+  // as the other routes; any other fd passes through untouched.
+  let origFsWriteSync = fs.writeSync;
+  let origFsWrite = fs.write;
+  fs.writeSync = function (fd, ...rest) {
+    return origFsWriteSync.call(this, fd === 1 ? 2 : fd, ...rest);
+  };
+  fs.write = function (fd, ...rest) {
+    return origFsWrite.call(this, fd === 1 ? 2 : fd, ...rest);
+  };
   try {
     return await fn();
   } finally {
@@ -275,6 +289,8 @@ async function withProgramOutputOnStderr(fn) {
       console[m] = ORIG_CONSOLE_METHODS[m];
     }
     process.stdout.write = origStdoutWrite;
+    fs.writeSync = origFsWriteSync;
+    fs.write = origFsWrite;
   }
 }
 
