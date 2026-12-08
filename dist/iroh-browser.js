@@ -25423,6 +25423,44 @@ var iroh = (function () {
     return new Error("Iroh.compileIrohscript: " + detail);
   }
 
+  // IrohScript's BASIC math builtins -> the JavaScript they emit. The
+  // names are declared (and reserved) by the checker's BUILTIN_FUNCTIONS
+  // table, so a Call to one of these names in a checked program is always
+  // the builtin, never a user function.
+  //
+  // Exp/Log/Sqrt/Pow emit checked helpers (BUILTIN_HELPERS below), not
+  // bare Math.* calls: the Python interpreter evaluates the same
+  // builtins with the math module and raises IrohRuntimeError on domain
+  // errors (ValueError -> "math domain error", OverflowError -> "math
+  // range error", interpreter.py _eval_call), so the compiled leg must
+  // throw on the same inputs instead of silently returning NaN or
+  // Infinity the way Math.* does. Abs is the exception: Python's abs
+  // raises on no numeric input, so Math.abs needs no check.
+  var BUILTIN_CALLS = {
+    Exp: "__iroh_exp",
+    Log: "__iroh_log",
+    Sqrt: "__iroh_sqrt",
+    Abs: "Math.abs",
+    Pow: "__iroh_pow",
+  };
+
+  // The checked builtin helpers, emitted into the header of a compiled
+  // program when it uses the named builtin (same pattern as
+  // __iroh_pymod). Each mirrors the interpreter's domain rules exactly:
+  // Log throws for x <= 0, Sqrt for x < 0, Exp when a finite input
+  // overflows to Infinity, Pow for a zero base with a negative exponent
+  // or a negative base with a non-integer exponent (domain) and when
+  // finite inputs overflow to an infinite result (range). The error
+  // message matches the interpreter's "Builtin '<name>': <detail>"
+  // wording and names the offending argument(s).
+  var BUILTIN_HELPERS = {
+    Exp: "function __iroh_exp(x) { var r = Math.exp(x); if (r === Infinity && x !== Infinity) { throw new Error(\"Builtin 'Exp': math range error (argument: \" + x + \")\"); } return r; }",
+    Log: "function __iroh_log(x) { if (x <= 0) { throw new Error(\"Builtin 'Log': math domain error (argument: \" + x + \")\"); } return Math.log(x); }",
+    Sqrt: "function __iroh_sqrt(x) { if (x < 0) { throw new Error(\"Builtin 'Sqrt': math domain error (argument: \" + x + \")\"); } return Math.sqrt(x); }",
+    Pow: "function __iroh_pow(x, y) { if ((x === 0 && y < 0) || (x < 0 && isFinite(y) && y % 1 !== 0)) { throw new Error(\"Builtin 'Pow': math domain error (arguments: \" + x + \", \" + y + \")\"); } var r = Math.pow(x, y); if ((r === Infinity || r === -Infinity) && isFinite(x) && isFinite(y)) { throw new Error(\"Builtin 'Pow': math range error (arguments: \" + x + \", \" + y + \")\"); } return r; }",
+  };
+  var BUILTIN_HELPER_ORDER = ["Exp", "Log", "Sqrt", "Pow"];
+
   // Default value for an IrohScript type (for LET with no initializer
   // and for STRUCT field defaults). Same table as the translator's:
   // Int/Float -> 0, String -> "", Bool -> false, Vector -> [], a struct
@@ -25439,6 +25477,7 @@ var iroh = (function () {
     var lines = [];
     var indentLevel = 0;
     var needsPymod = false;
+    var usedBuiltins = {};
     function indentStr() { return "  ".repeat(indentLevel); }
     function emitLine(text) { lines.push(indentStr() + text); }
     var BIN_PREC = { OR: 1, AND: 2, EQ: 3, NEQ: 3, LT: 3, LE: 3, GT: 3, GE: 3, ADD: 4, SUB: 4, MUL: 5, DIV: 5, MOD: 5 };
@@ -25471,7 +25510,14 @@ var iroh = (function () {
       } else if (node.node === "UnaryOp") {
         out = (node.op === "NOT" ? "!" : "-") + expr(node.operand, 6);
       } else if (node.node === "Call") {
-        out = expr(node.callee, 7) + "(" + node.args.map(function(a) { return expr(a, 0); }).join(", ") + ")";
+        var calleeText = expr(node.callee, 7);
+        if (node.callee.node === "Name" && Object.prototype.hasOwnProperty.call(BUILTIN_CALLS, node.callee.name)) {
+          calleeText = BUILTIN_CALLS[node.callee.name];
+          if (Object.prototype.hasOwnProperty.call(BUILTIN_HELPERS, node.callee.name)) {
+            usedBuiltins[node.callee.name] = true;
+          }
+        }
+        out = calleeText + "(" + node.args.map(function(a) { return expr(a, 0); }).join(", ") + ")";
       } else if (node.node === "MemberAccess") {
         out = expr(node.object, 7) + "." + node.member;
       } else {
@@ -25588,6 +25634,14 @@ var iroh = (function () {
       var header = [];
       if (needsPymod) {
         header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
+        header.push("");
+      }
+      var emittedBuiltins = [];
+      for (var bi = 0; bi < BUILTIN_HELPER_ORDER.length; ++bi) {
+        if (usedBuiltins[BUILTIN_HELPER_ORDER[bi]]) { emittedBuiltins.push(BUILTIN_HELPERS[BUILTIN_HELPER_ORDER[bi]]); }
+      }
+      if (emittedBuiltins.length > 0) {
+        header = header.concat(emittedBuiltins);
         header.push("");
       }
       return header.concat(lines).join("\n") + "\n";

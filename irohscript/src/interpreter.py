@@ -24,8 +24,22 @@ semantics (truncated division/modulo), that is a one-line change in
 _eval_binop, and it is listed as a question for him.
 """
 
+import math
+
+from .checker import BUILTIN_FUNCTIONS
 from .errors import RuntimeError_ as IrohRuntimeError
 from .typesys import default_value
+
+# Runtime half of the checker's BUILTIN_FUNCTIONS table: the same
+# BASIC math builtins, evaluated with Python's math module (Abs is
+# the Python builtin). Arity comes from the shared table.
+_BUILTIN_IMPLS = {
+    "Exp": math.exp,
+    "Log": math.log,
+    "Sqrt": math.sqrt,
+    "Abs": abs,
+    "Pow": math.pow,
+}
 
 
 class _Return(Exception):
@@ -385,6 +399,20 @@ class Interpreter:
             raise IrohRuntimeError(
                 "Call to %r: namespaces are runtime extensions, not "
                 "available in the MVP" % name)
+        if name in BUILTIN_FUNCTIONS:
+            if len(expr["args"]) != BUILTIN_FUNCTIONS[name]:
+                raise IrohRuntimeError(
+                    "Function %r takes %d argument(s), got %d"
+                    % (name, BUILTIN_FUNCTIONS[name], len(expr["args"])))
+            args = [self._eval(a, env) for a in expr["args"]]
+            for a in args:
+                if isinstance(a, bool) or not isinstance(a, (int, float)):
+                    raise IrohRuntimeError(
+                        "Builtin %r requires numbers" % name)
+            try:
+                return _BUILTIN_IMPLS[name](*args)
+            except (ValueError, OverflowError) as exc:
+                raise IrohRuntimeError("Builtin %r: %s" % (name, exc))
         func = env.lookup(name)
         if isinstance(func, StructValue) or isinstance(func, EnumValue):
             raise IrohRuntimeError("%r is not callable" % name)

@@ -164,5 +164,44 @@ class TestInterpreterFeatures(unittest.TestCase):
             run("PRINT nope")
 
 
+class TestInterpreterBuiltins(unittest.TestCase):
+    def test_exp_runs(self):
+        out = run("LET y = Exp(0.0)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 1.0)
+
+    def test_sigmoid_program_runs(self):
+        out = run("FUNCTION Sigmoid(z)\n RETURN 1.0 / (1.0 + Exp(0.0 - z))\n"
+                  "END FUNCTION\nLET s = Sigmoid(0.0)\nPRINT s")
+        self.assertEqual(out["variables"]["s"], 0.5)
+
+    def test_pow_and_sqrt_run(self):
+        out = run("LET h = Sqrt(Pow(3.0, 2.0) + Pow(4.0, 2.0))\nPRINT h")
+        self.assertEqual(out["variables"]["h"], 5.0)
+
+    def test_log_runs(self):
+        out = run("LET y = Log(1.0)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 0.0)
+
+    def test_abs_runs(self):
+        out = run("LET y = Abs(0.0 - 3.5)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 3.5)
+
+    def test_builtin_domain_errors_are_runtime_errors(self):
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Sqrt(0.0 - 1.0)")
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Log(0.0)")
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Exp(1000.0)")
+
+    def test_builtin_wrong_arity_is_a_compile_error(self):
+        with self.assertRaises(CompileError):
+            run("LET y = Exp(1.0, 2.0)")
+
+    def test_builtin_name_cannot_be_redeclared(self):
+        with self.assertRaises(CompileError):
+            run("FUNCTION Exp(x)\n RETURN x\nEND FUNCTION")
+
+
 if __name__ == "__main__":
     unittest.main()

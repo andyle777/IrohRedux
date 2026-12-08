@@ -13,6 +13,10 @@ CompileError. Rules enforced:
     (Int and Float are distinct; Unknown is compatible with everything).
   - IF conditions must be Bool (or Unknown).
   - Function calls check arity when the callee is a known function.
+  - A small set of BASIC math builtins (Exp, Log, Sqrt, Abs, Pow) is
+    predeclared in the global scope — BASIC, the language's first
+    parent, has always carried EXP/LOG/SQR/ABS as core functions.
+    The names are reserved: user code cannot redeclare them.
   - Struct field access and enum member access are checked against the
     declaration; member access on anything else is an error.
   - Namespaces brought in by IMPORT (Memory, Vector, Agents, OmniMesh)
@@ -27,6 +31,20 @@ from . import ast_nodes as A
 from .errors import (NameResolutionError, SemanticError, TypeCheckError)
 from .typesys import (UNKNOWN, INT, STRING, FLOAT, BOOL, Type,
                       parse_type_name, compatible, type_of_literal)
+
+
+# BASIC math builtins: name -> arity. Predeclared in the global scope
+# by the Checker; evaluated by the interpreter (math module) and
+# emitted as Math.* calls by the JavaScript code generator. Params
+# are untyped (arity is enforced, argument types are not), matching
+# the MVP's untyped user functions. One table, three backends.
+BUILTIN_FUNCTIONS = {
+    "Exp": 1,
+    "Log": 1,
+    "Sqrt": 1,
+    "Abs": 1,
+    "Pow": 2,
+}
 
 
 class Symbol:
@@ -45,6 +63,13 @@ class Checker:
         self.scopes = [{}]            # stack of {name: Symbol}
         self.declared_types = {}      # struct/enum name -> Type
         self.in_function = 0
+        # Predeclare the BASIC math builtins in the global scope.
+        # Seeding them here (rather than in _predeclare) makes the
+        # names reserved: a user FUNCTION with a builtin's name hits
+        # the duplicate-declaration error in _predeclare.
+        for name, arity in BUILTIN_FUNCTIONS.items():
+            params = [("arg%d" % (i + 1), None) for i in range(arity)]
+            self.scopes[0][name] = Symbol("func", UNKNOWN, params=params)
 
     # ------------------------------------------------------------ scopes
     def push(self):

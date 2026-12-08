@@ -180,3 +180,70 @@ test("codegen drift: the checked-in src/neurons-irohscript.js matches a fresh co
   assert.equal(lines[2], "// (IrohScript -> JavaScript, src/irohscript-codegen.js; division/modulo are Python-style.)");
   assert.equal(lines.slice(3).join("\n"), fresh);
 });
+
+test("compileIrohscript: the Exp builtin emits the checked __iroh_exp helper and a sigmoid runs", async () => {
+  let mod = await importCompiled(
+    "FUNCTION Sigmoid(z)\n    RETURN 1.0 / (1.0 + Exp(0.0 - z))\nEND FUNCTION\n"
+  );
+  assert.equal(mod.Sigmoid(0), 0.5);
+  assert.ok(Math.abs(mod.Sigmoid(2) - 0.8807970779778823) < 1e-15);
+});
+
+test("compileIrohscript: Pow and Sqrt builtins run", async () => {
+  let mod = await importCompiled(
+    "FUNCTION Hypot(a, b)\n    RETURN Sqrt(Pow(a, 2.0) + Pow(b, 2.0))\nEND FUNCTION\n"
+  );
+  assert.equal(mod.Hypot(3, 4), 5);
+});
+
+test("compileIrohscript: a builtin call with the wrong arity is a compile error", () => {
+  assert.throws(
+    () => Iroh.compileIrohscript("FUNCTION F(x)\n    RETURN Exp(x, x)\nEND FUNCTION\n", { irohscriptHome: path.join(ROOT, "irohscript") }),
+    /takes 1 argument/
+  );
+});
+
+test("compileIrohscript: a builtin name cannot be redeclared as a function", () => {
+  assert.throws(
+    () => Iroh.compileIrohscript("FUNCTION Exp(x)\n    RETURN x\nEND FUNCTION\n", { irohscriptHome: path.join(ROOT, "irohscript") }),
+    /already declared/
+  );
+});
+
+// Domain-error parity with the Python interpreter: the interpreter
+// raises IrohRuntimeError for Sqrt(-1), Log(0) and Exp(1000)
+// (test_interpreter.py::test_builtin_domain_errors_are_runtime_errors),
+// so the compiled leg throws on the same inputs instead of returning
+// the NaN / -Infinity / Infinity that bare Math.* calls would give.
+test("compileIrohscript: builtin domain errors throw, matching the interpreter", async () => {
+  let mod = await importCompiled(
+    "FUNCTION FLog(x)\n    RETURN Log(x)\nEND FUNCTION\n" +
+    "FUNCTION FSqrt(x)\n    RETURN Sqrt(x)\nEND FUNCTION\n" +
+    "FUNCTION FExp(x)\n    RETURN Exp(x)\nEND FUNCTION\n" +
+    "FUNCTION FPow(x, y)\n    RETURN Pow(x, y)\nEND FUNCTION\n"
+  );
+  assert.throws(() => mod.FLog(0), /Builtin 'Log': math domain error/);
+  assert.throws(() => mod.FLog(-1), /Builtin 'Log': math domain error/);
+  assert.throws(() => mod.FSqrt(-1), /Builtin 'Sqrt': math domain error/);
+  assert.throws(() => mod.FExp(1000), /Builtin 'Exp': math range error/);
+  assert.throws(() => mod.FPow(0, -1), /Builtin 'Pow': math domain error/);
+  assert.throws(() => mod.FPow(-2, 0.5), /Builtin 'Pow': math domain error/);
+  assert.throws(() => mod.FPow(10, 1000), /Builtin 'Pow': math range error/);
+});
+
+test("compileIrohscript: builtin valid inputs still compute, matching the interpreter", async () => {
+  let mod = await importCompiled(
+    "FUNCTION FLog(x)\n    RETURN Log(x)\nEND FUNCTION\n" +
+    "FUNCTION FSqrt(x)\n    RETURN Sqrt(x)\nEND FUNCTION\n" +
+    "FUNCTION FExp(x)\n    RETURN Exp(x)\nEND FUNCTION\n" +
+    "FUNCTION FAbs(x)\n    RETURN Abs(x)\nEND FUNCTION\n" +
+    "FUNCTION FPow(x, y)\n    RETURN Pow(x, y)\nEND FUNCTION\n"
+  );
+  assert.equal(mod.FLog(1), 0);
+  assert.equal(mod.FSqrt(4), 2);
+  assert.equal(mod.FExp(0), 1);
+  assert.equal(mod.FAbs(0 - 3.5), 3.5);
+  assert.equal(mod.FPow(3, 2), 9);
+  assert.equal(mod.FPow(-2, 3), -8);
+  assert.equal(mod.FPow(0, 0), 1);
+});
