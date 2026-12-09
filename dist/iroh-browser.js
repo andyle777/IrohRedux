@@ -21816,7 +21816,11 @@ var iroh = (function () {
             var lower = slice.lower ? expr(slice.lower) : "";
             var upper = slice.upper ? expr(slice.upper) : "";
             if (slice.step) { return stubExpr("slice with a step"); }
-            return expr(node.value) + ".slice(" + lower + (upper !== "" || lower !== "" ? ", " + upper : "") + ")";
+            var base = expr(node.value);
+            if (lower !== "" && upper !== "") { return base + ".slice(" + lower + ", " + upper + ")"; }
+            if (upper !== "") { return base + ".slice(0, " + upper + ")"; }
+            if (lower !== "") { return base + ".slice(" + lower + ")"; }
+            return base + ".slice()";
           }
           return expr(node.value) + "[" + expr(slice) + "]";
         }
@@ -22280,9 +22284,12 @@ var iroh = (function () {
           if (code[ii] === "+" || code[ii] === "-") { ii += 1; }
           while (ii < code.length && isDigit(code[ii])) { ii += 1; }
         }
-        // Suffixes (f, u, l, ll) are dropped — the value is what matters.
+        // Suffixes (f, u, l, ll) are consumed but excluded from the
+        // token text — the value is what matters, and Number("10u")
+        // would be NaN.
+        var numEnd = ii;
         while (ii < code.length && /[fFuUlL]/.test(code[ii])) { ii += 1; }
-        tokens.push({ type: "number", value: code.slice(start$1, ii) });
+        tokens.push({ type: "number", value: code.slice(start$1, numEnd) });
         continue;
       }
       if (isIdentStart(c)) {
@@ -22578,17 +22585,21 @@ var iroh = (function () {
       return parsePostfix();
     }
 
+    // Loosest-binding first: parseBinary(0) is the outermost level,
+    // so the table runs from || down to the multiplicative operators,
+    // matching C++ precedence (… << >> bind looser than + -, which
+    // bind looser than * / %).
     var BIN_LEVELS = [
-      ["*", "/", "%"],
-      ["+", "-"],
-      ["<<", ">>"],
-      ["<", "<=", ">", ">="],
-      ["==", "!="],
-      ["&"],
-      ["^"],
-      ["|"],
+      ["||"],
       ["&&"],
-      ["||"] ];
+      ["|"],
+      ["^"],
+      ["&"],
+      ["==", "!="],
+      ["<", "<=", ">", ">="],
+      ["<<", ">>"],
+      ["+", "-"],
+      ["*", "/", "%"] ];
 
     function parseBinary(level) {
       if (level >= BIN_LEVELS.length) { return parseUnary(); }
@@ -23008,7 +23019,10 @@ var iroh = (function () {
             var method = callee.property.name;
             if (method === "push_back") { return obj$1 + ".push(" + args.join(", ") + ")"; }
             if (method === "size") { return obj$1 + ".length"; }
-            if (method === "substr") { return obj$1 + ".substring(" + args.join(", ") + ")"; }
+            // C++ substr(pos, len) takes a LENGTH as its second
+            // argument; JS substring takes an end index. substr()
+            // matches the C++ semantics exactly.
+            if (method === "substr") { return obj$1 + ".substr(" + args.join(", ") + ")"; }
             return obj$1 + "." + method + "(" + args.join(", ") + ")";
           }
           return stubExpr("call of computed callee");
@@ -23046,7 +23060,19 @@ var iroh = (function () {
             var name = d.id.name;
             var prefix = declared[name] ? "" : "let ";
             declared[name] = true;
-            emitLine(prefix + name + (d.init ? " = " + expr(d.init) : "") + ";");
+            var initText = "";
+            if (d.init) {
+              initText = " = " + expr(d.init);
+            } else if (node.cppType && node.cppType.indexOf("std::vector<") === 0) {
+              // A default-constructed vector is an empty container,
+              // not an undefined binding — `let xs;` would make the
+              // first push_back throw.
+              initText = " = []";
+            } else if (node.cppType === "std::string" || node.cppType === "string") {
+              // Same root cause: a default-constructed string is "".
+              initText = " = \"\"";
+            }
+            emitLine(prefix + name + initText + ";");
           }
           return;
         }
@@ -23200,9 +23226,13 @@ var iroh = (function () {
     report.notes.push(
       "Static-only leg: there is no tracer for C++, so this translation uses the source alone — no runtime types, no branch evidence."
     );
-    var parser = makeCppParser(code);
     var ast;
     try {
+      // Construction tokenizes, so it belongs inside the try: a
+      // tokenizer failure (unterminated string/comment) must take the
+      // same graceful fallback as a parse failure, not escape
+      // Iroh.translate as a raw throw.
+      var parser = makeCppParser(code);
       ast = parser.parseProgram();
     } catch (e) {
       if (e instanceof CppParseError) {

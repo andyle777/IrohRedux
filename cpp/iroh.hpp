@@ -33,6 +33,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/wait.h>
@@ -292,7 +293,16 @@ class JsonParser {
     }
     if (pos_ == start) fail("expected a value");
     Json v;
-    v.value = std::stod(text_.substr(start, pos_ - start));
+    // std::stod throws std::out_of_range wherever strtod sets
+    // ERANGE — including subnormal results (1e-308), which
+    // JSON.parse accepts fine. Fall back to strtod's value so the
+    // parser mirrors JSON.parse on the full double range.
+    std::string tok = text_.substr(start, pos_ - start);
+    try {
+      v.value = std::stod(tok);
+    } catch (const std::out_of_range&) {
+      v.value = std::strtod(tok.c_str(), nullptr);
+    }
     return v;
   }
 };
@@ -526,9 +536,37 @@ class Tracer {
     }
   }
 
+  // Category-filtered variants, mirroring Client::run and the CLI's
+  // --events: keep only events whose "category" is in the set (e.g.
+  // {"CALL"} keeps FUNCTION_CALL and FUNCTION_CALL_END). An empty
+  // set keeps everything.
+  NativeTrace trace_code(const std::string& code,
+                         const std::set<std::string>& categories) {
+    return filter_categories(trace_code(code), categories);
+  }
+
+  NativeTrace trace_file(const std::string& path,
+                         const std::set<std::string>& categories) {
+    return filter_categories(trace_file(path), categories);
+  }
+
  private:
   std::string rt_;
   std::string cxx_;
+
+  static NativeTrace filter_categories(NativeTrace trace,
+                                       const std::set<std::string>& categories) {
+    if (categories.empty()) return trace;
+    std::vector<Json> kept;
+    for (auto& e : trace.events) {
+      if (e["category"].is_string() &&
+          categories.count(e["category"].as_string()) > 0) {
+        kept.push_back(std::move(e));
+      }
+    }
+    trace.events = std::move(kept);
+    return trace;
+  }
 
   static std::string env_or(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);

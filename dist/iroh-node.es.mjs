@@ -21820,7 +21820,11 @@ function makePyJSEmitter(report) {
           let lower = slice.lower ? expr(slice.lower) : "";
           let upper = slice.upper ? expr(slice.upper) : "";
           if (slice.step) return stubExpr("slice with a step");
-          return expr(node.value) + ".slice(" + lower + (upper !== "" || lower !== "" ? ", " + upper : "") + ")";
+          let base = expr(node.value);
+          if (lower !== "" && upper !== "") return base + ".slice(" + lower + ", " + upper + ")";
+          if (upper !== "") return base + ".slice(0, " + upper + ")";
+          if (lower !== "") return base + ".slice(" + lower + ")";
+          return base + ".slice()";
         }
         return expr(node.value) + "[" + expr(slice) + "]";
       }
@@ -22284,9 +22288,12 @@ function tokenizeCpp(code) {
         if (code[ii] === "+" || code[ii] === "-") ii += 1;
         while (ii < code.length && isDigit(code[ii])) ii += 1;
       }
-      // Suffixes (f, u, l, ll) are dropped — the value is what matters.
+      // Suffixes (f, u, l, ll) are consumed but excluded from the
+      // token text — the value is what matters, and Number("10u")
+      // would be NaN.
+      let numEnd = ii;
       while (ii < code.length && /[fFuUlL]/.test(code[ii])) ii += 1;
-      tokens.push({ type: "number", value: code.slice(start, ii) });
+      tokens.push({ type: "number", value: code.slice(start, numEnd) });
       continue;
     }
     if (isIdentStart(c)) {
@@ -22582,17 +22589,21 @@ function makeCppParser(code) {
     return parsePostfix();
   }
 
+  // Loosest-binding first: parseBinary(0) is the outermost level,
+  // so the table runs from || down to the multiplicative operators,
+  // matching C++ precedence (… << >> bind looser than + -, which
+  // bind looser than * / %).
   const BIN_LEVELS = [
-    ["*", "/", "%"],
-    ["+", "-"],
-    ["<<", ">>"],
-    ["<", "<=", ">", ">="],
-    ["==", "!="],
-    ["&"],
-    ["^"],
-    ["|"],
-    ["&&"],
     ["||"],
+    ["&&"],
+    ["|"],
+    ["^"],
+    ["&"],
+    ["==", "!="],
+    ["<", "<=", ">", ">="],
+    ["<<", ">>"],
+    ["+", "-"],
+    ["*", "/", "%"],
   ];
 
   function parseBinary(level) {
@@ -23013,7 +23024,10 @@ function makeCppJSEmitter(report) {
           let method = callee.property.name;
           if (method === "push_back") return obj + ".push(" + args.join(", ") + ")";
           if (method === "size") return obj + ".length";
-          if (method === "substr") return obj + ".substring(" + args.join(", ") + ")";
+          // C++ substr(pos, len) takes a LENGTH as its second
+          // argument; JS substring takes an end index. substr()
+          // matches the C++ semantics exactly.
+          if (method === "substr") return obj + ".substr(" + args.join(", ") + ")";
           return obj + "." + method + "(" + args.join(", ") + ")";
         }
         return stubExpr("call of computed callee");
@@ -23051,7 +23065,19 @@ function makeCppJSEmitter(report) {
           let name = d.id.name;
           let prefix = declared[name] ? "" : "let ";
           declared[name] = true;
-          emitLine(prefix + name + (d.init ? " = " + expr(d.init) : "") + ";");
+          let initText = "";
+          if (d.init) {
+            initText = " = " + expr(d.init);
+          } else if (node.cppType && node.cppType.indexOf("std::vector<") === 0) {
+            // A default-constructed vector is an empty container,
+            // not an undefined binding — `let xs;` would make the
+            // first push_back throw.
+            initText = " = []";
+          } else if (node.cppType === "std::string" || node.cppType === "string") {
+            // Same root cause: a default-constructed string is "".
+            initText = " = \"\"";
+          }
+          emitLine(prefix + name + initText + ";");
         }
         return;
       }
@@ -23205,9 +23231,13 @@ function translateFromCpp(code) {
   report.notes.push(
     "Static-only leg: there is no tracer for C++, so this translation uses the source alone — no runtime types, no branch evidence."
   );
-  let parser = makeCppParser(code);
   let ast;
   try {
+    // Construction tokenizes, so it belongs inside the try: a
+    // tokenizer failure (unterminated string/comment) must take the
+    // same graceful fallback as a parse failure, not escape
+    // Iroh.translate as a raw throw.
+    let parser = makeCppParser(code);
     ast = parser.parseProgram();
   } catch (e) {
     if (e instanceof CppParseError) {

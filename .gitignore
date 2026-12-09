@@ -90,6 +90,9 @@ www
 cpp/example
 cpp/test_client
 cpp/test_filter
+cpp/test_trace
+cpp/test_translate
+cpp/test_translate_py
 
 # Python bytecode
 __pycache__/
@@ -105,3 +108,8 @@ test-results/
 
 # Generated AI consumer bundle
 ai-bundle/
+cpp/test_translate_iroh
+cpp/test_translate_js
+cpp/test_translate_jscpp
+cpp/test_translate_jsiroh
+cpp/test_translate_dispatch

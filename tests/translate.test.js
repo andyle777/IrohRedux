@@ -426,6 +426,55 @@ test("C++ -> JS reports code outside the subset instead of guessing", () => {
   assert.equal(out.report.staticOnly, true);
 });
 
+// --- C++ -> JS regression pins (run-3 fixes) ---------------------------
+// Each case below pins behaviour that the C++ port's slice-1 parity
+// run found broken in this leg; checkCppToJs also runs the C++
+// original under g++, so the expected stdout is C++'s own answer.
+
+checkCppToJs(
+  "operator precedence (multiplicative binds tighter than additive)",
+  "#include <iostream>\nint main() { std::cout << 1 + 2 * 3 << std::endl; std::cout << 2 * 3 + 4 * 5 << std::endl; std::cout << 10 - 2 * 3 << std::endl; return 0; }\n",
+  "7\n26\n4\n"
+);
+checkCppToJs(
+  "cout chain with an additive argument",
+  "#include <iostream>\n#include <vector>\nint main() { std::vector<int> xs = {10, 32}; std::cout << xs[0] + xs[1] << std::endl; return 0; }\n",
+  "42\n"
+);
+checkCppToJs(
+  "substr takes a position and a length",
+  "#include <iostream>\n#include <string>\nint main() { std::string s = \"hello\"; std::cout << s.substr(1, 3) << std::endl; return 0; }\n",
+  "ell\n"
+);
+checkCppToJs(
+  "default-constructed vector starts empty",
+  "#include <iostream>\n#include <vector>\nint main() { std::vector<int> xs; xs.push_back(7); xs.push_back(8); std::cout << xs.size() << std::endl; return 0; }\n",
+  "2\n"
+);
+checkCppToJs(
+  "integer suffixes are dropped, not NaN",
+  "#include <iostream>\nint main() { unsigned int a = 10u; long b = 20L; std::cout << a + b << std::endl; std::cout << 5ull << std::endl; return 0; }\n",
+  "30\n5\n"
+);
+
+test("C++ -> JS tokenizer failures take the graceful fallback, not a throw", () => {
+  let out = Iroh.translate("#include <iostream>\nint main() { std::string s = \"oops; return 0; }\n", {
+    from: "cpp",
+    to: "javascript",
+  });
+  assert.equal(out.report.ok, false);
+  assert.ok(out.report.unsupported.length > 0);
+  assert.match(out.code, /could not parse the C\+\+ source: unterminated string literal/);
+  assert.equal(out.report.staticOnly, true);
+
+  let comment = Iroh.translate("int main() { /* never closed\n return 0; }\n", {
+    from: "cpp",
+    to: "javascript",
+  });
+  assert.equal(comment.report.ok, false);
+  assert.match(comment.code, /unterminated block comment/);
+});
+
 // --- CLI --translate ------------------------------------------------------
 
 function runCli(code, args) {
@@ -612,6 +661,35 @@ checkPyToJs(
   "remainder is floored (Python % semantics)",
   "print(-5 % 3)\nprint(5 % -3)\nprint(5 % 3)\nprint(-5.5 % 2)\n",
   "1\n-1\n2\n0.5\n"
+);
+
+// Open slices: an omitted bound must not leave a hole in the emitted
+// argument list. xs[:2] used to emit `xs.slice(, 2)` — text node
+// cannot parse — while the report still said ok:true; xs[1:] emitted
+// a trailing `, )`. Each case prints scalars only (a raw list print
+// formats differently under node and python3).
+checkPyToJs(
+  "open slice, omitted lower bound",
+  "xs = [10, 20, 30]\nys = xs[:2]\nprint(ys[0])\nprint(ys[1])\nprint(len(ys))\n",
+  "10\n20\n2\n"
+);
+
+checkPyToJs(
+  "open slice, omitted upper bound",
+  "xs = [10, 20, 30]\nys = xs[1:]\nprint(ys[0])\nprint(ys[1])\nprint(len(ys))\n",
+  "20\n30\n2\n"
+);
+
+checkPyToJs(
+  "open slice, both bounds omitted",
+  "xs = [10, 20, 30]\nys = xs[:]\nprint(len(ys))\nprint(ys[2])\n",
+  "3\n30\n"
+);
+
+checkPyToJs(
+  "open slice, negative lower bound",
+  "xs = [10, 20, 30]\nys = xs[-2:]\nprint(ys[0])\nprint(ys[1])\nprint(len(ys))\n",
+  "20\n30\n2\n"
 );
 
 test("C++ refuses a function called with conflicting argument types", () => {
