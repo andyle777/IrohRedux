@@ -27,6 +27,15 @@
 // implementation (see test_translate_dispatch_cases.h), never
 // hand-derived; expected run output is the suite's own.
 //
+// One exception to the exact-match rule above: a report's verify
+// block names the probing machine's Python version verbatim.
+// That version is a property of the machine, not of the
+// translation — the JS suite asserts only its shape
+// (/^\d+\.\d+\.\d+$/, tests/translate.test.js) — so the report
+// comparison masks it on both sides (maskInterpreter below).
+// Without the mask the goldens, frozen on the generation
+// machine's Python 3.12.3, fail on any other patch version.
+//
 // Build & run:  g++ -std=c++17 -Wall -Wextra test_translate_dispatch.cpp -o test_translate_dispatch && ./test_translate_dispatch
 // (or `make test` in this directory).
 
@@ -58,6 +67,18 @@ static std::string g_home;  // repo's irohscript/
       ++g_failures;                                                     \
     }                                                                   \
   } while (0)
+
+// Replace the version value of a report's "interpreter":"X.Y.Z"
+// with "*" (see the header note). A no-op when the key is absent.
+static std::string maskInterpreter(const std::string& json) {
+  const std::string key = "\"interpreter\":\"";
+  std::string::size_type at = json.find(key);
+  if (at == std::string::npos) return json;
+  std::string::size_type begin = at + key.size();
+  std::string::size_type end = json.find('"', begin);
+  if (end == std::string::npos) return json;
+  return json.substr(0, begin) + "*" + json.substr(end);
+}
 
 static void checkStrEq(const std::string& actual, const std::string& expected,
                        const char* what, int line) {
@@ -273,7 +294,8 @@ int main() {
     Result r = translate(c.src, options);
     std::string what = std::string("case ") + c.name;
     CHECK_STR(r.code, c.code, (what + " code").c_str());
-    CHECK_STR(reportJson(r), c.report, (what + " report").c_str());
+    CHECK_STR(maskInterpreter(reportJson(r)), maskInterpreter(c.report),
+              (what + " report").c_str());
     if (c.runKind[0] != '\0') {
       ProcOut run = runEmitted(c.runKind, r.code);
       CHECK(run.exitCode == 0);
