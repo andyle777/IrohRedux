@@ -26,6 +26,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
+git pull origin master
+npm run build:catalog
+git add memory/iroh-memory.sqlite3
+git commit -m "Regenerate memory catalog after C++ port"
+git push origin master
       - run: npm test
       - name: AI interoperability contract and local execution
         run: node --test tests/ai-bridge.test.cjs
