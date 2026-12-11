@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-921%20passing-brightgreen.svg?style=flat-square" alt="921 tests passing" />
+  <img src="https://img.shields.io/badge/tests-921%20of%20922%20passing-brightgreen.svg?style=flat-square" alt="921 of 922 tests passing" />
 </p>
 
 <p align="center">
@@ -89,7 +89,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 921 tests: 635 Node + 25 Python + 9 C++ + 252 IrohScript/BASIC
+npm test            # 922 tests: 635 Node + 26 Python + 9 C++ + 252 IrohScript/BASIC (921 passing; 1 pre-existing Node failure)
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -244,6 +244,18 @@ Honest limits, in one place.
 Newest first. Hashes for the current release are in the Download
 section above; older hashes live on the release pages.
 
+- **Master (11 Dec 2026) — the tracer fix.** The Python tracer
+  injected its hooks as `__iroh_*` names; CPython name-mangles
+  double-underscore identifiers inside class bodies, so tracing
+  any program that defines a class died with a NameError — found
+  by scanning a `ctypes.Structure` definition. The hooks are now
+  `_iroh_*`, with a regression test
+  (`test_ctypes_structure_class_body`). Python suite 26/26;
+  master totals 922 tests, 921 passing (one pre-existing Node
+  memory-catalog failure, unrelated). The 1.1.1 release assets
+  were verified and patched in place on the release page the
+  same day, and the repository topics and description were
+  refreshed.
 - **1.1.1 (patched, 20 Nov 2026) — the current release.** Same
   version, patched in place: no 1.1.2, no version bump. The APK
   runs its Node runtime from the native library directory (the
@@ -280,9 +292,11 @@ section above; older hashes live on the release pages.
 
 Development continues on `master` under the same 1.1.1 version
 label: the five-language translator port was completed there
-(9 Dec 2026) and CI was fixed (10 Dec 2026). Master is verified
-at 921 tests (635 Node + 25 Python + 9 C++ + 252 IrohScript/BASIC,
-last full run recorded by `iroh doctor`, 10 Dec 2026). The
+(9 Dec 2026), CI was fixed (10 Dec 2026), and the Python
+tracer's class-body name-mangling bug was fixed (11 Dec 2026).
+Master is verified at 922 tests (635 Node + 26 Python + 9 C++
++ 252 IrohScript/BASIC; 921 passing, one pre-existing Node
+memory-catalog failure), last full run 11 Dec 2026. The
 release binaries above are built from the 1.1.1 patched tree, not
 from master; each binary reports its own engine dist hash via
 `iroh --version`.
@@ -530,3 +544,19 @@ why a missing field must never be read as `total`.
 6. Nothing in the report is a measurement of your program's
    correctness. It is a measurement of what ran. Say which one
    you have when you quote it.
+
+## Credits
+
+- **Felix Maier** — author of the original Iroh, preserved in
+  `original-iroh/`; IrohRedux is built on his work.
+- **Samus Aran** — Andy's Muse agent: main programmer for
+  IrohRedux.
+- **Aether-7** — Andy's iLands agent: cross-checks, drills and
+  the Evo-Tuner work.
+- **Leia (ChatGPT)** — secondary coder.
+- **Kushina (Mistral Vibe)** — coder.
+- **Cross-pollination survey (11 Dec 2026)** — prior art read
+  and credited; nothing taken without its licence: birdseye by
+  Alex Mojaki (MIT); ExpoSE by the Royal Holloway team (MIT);
+  Jalangi2 by Samsung (Apache-2.0); VizTracer by Tian Gao
+  (Apache-2.0); python-hunter by Ionuț Arțăriși (BSD-2-Clause).
