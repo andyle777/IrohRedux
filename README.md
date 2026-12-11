@@ -7,14 +7,14 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-822%20passing-brightgreen.svg?style=flat-square" alt="822 tests passing" />
+  <img src="https://img.shields.io/badge/tests-921%20passing-brightgreen.svg?style=flat-square" alt="921 tests passing" />
 </p>
 
 <p align="center">
   <b>Watch your code run. Change it while it runs.</b><br/>
-  <a href="//github.com/andyle777/IrohRedux/blob/master/GETTING_STARTED.md">Getting Started</a> ·
-  <a href="//github.com/andyle777/IrohRedux/blob/master/API.md">API</a> ·
-  <a href="//github.com/andyle777/IrohRedux/blob/master/CHANGELOG.md">Changelog</a> ·
+  <a href="GETTING_STARTED.md">Getting Started</a> ·
+  <a href="API.md">API</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/andyle777/IrohRedux/releases">Releases</a>
 </p>
 
@@ -38,26 +38,48 @@ inputs that drive a program down each branch.
 
 No LLM. No network. Deterministic rules over a trace.
 
-The original Iroh 0.3.0 (2018) source lives in `original-iroh/`.
-Its historical source is preserved; its build tooling is updated to
-Rollup 4.68.7 and compatible plugins, patched for the Rollup path
-traversal and DOM-clobbering advisories
-(GHSA-mw96-cpmx-2vgc and GHSA-gcx4-mw62-g8wm). IrohRedux is the fork
-that builds on it. The core idea is Felix Maier's.
+The original Iroh 0.3.0 (2018) source lives in `original-iroh/`,
+preserved as history. IrohRedux is the fork that builds on it.
+The core idea is Felix Maier's.
+
+## Download — 1.1.1 (patched)
+
+Current release: **1.1.1**, patched in place — no new version, no
+new tag. The patched build fixes the defects listed in the
+compatibility table below, including the Android APK that could not
+start on Android 10+.
+
+Direct links to the
+[v1.1.1 release](https://github.com/andyle777/IrohRedux/releases/tag/v1.1.1):
+
+- [iroh-1.1.1-linux](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-linux) — Linux (x86-64). 49,079,963 bytes — SHA-256 `04ac06427e4a16cac60d742c62c3cec07288ba2faf11e06f212c6ec0b61d18e7`
+- [iroh-1.1.1-macos](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos) — macOS (Intel). 54,066,771 bytes — SHA-256 `9a6a314ecb12369e785876c359b18742d1eb152379d76ff49b3aac411b398c05`
+- [iroh-1.1.1-macos-arm64](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos-arm64) — macOS (Apple Silicon). 48,139,877 bytes — SHA-256 `0060fcbb4c24402288f4019ba57e87cfcf8b521b1db6297701526114d5e43712`
+- [iroh-1.1.1-win.exe](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-win.exe) — Windows (x86-64). 40,450,537 bytes — SHA-256 `a1230116a7d1561a7df9b38245d0136663e668bbe2047743f70428f7bf5ca08a`
+- [iroh-1.1.1.apk](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1.apk) — Android, versionCode 112. 99,482,284 bytes — SHA-256 `aae9fe4fe636d6d656ad62d3230c5cdc4c01c922a534daec1bdf1c3ed6724328`
+- [iroh-1.1.1-ai-bundle.zip](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-ai-bundle.zip) — AI bundle: Python client, docs as plain text, JSON schemas and samples, per-file hash manifest. 145,480 bytes — SHA-256 `fb027e31532c498137170a4b1e3587fab121814f644be38af2017502506271d9`
+
+The release page also carries
+`iroh-1.1.1-amended-ai-bundle.zip`, an AI bundle rebuilt from a
+later amended master (22 Nov 2026). Everything else on the release
+is the patched build above.
+
+Older releases (1.1.0, 1.0.1) are on the
+[Releases page](https://github.com/andyle777/IrohRedux/releases).
 
 ## Install
 
-Download from the
-[Releases page](https://github.com/andyle777/IrohRedux/releases).
-No Node install needed for the binaries.
+No Node install needed for the binaries. Download, run.
 
-- **Windows, Linux, macOS:** the EXE for your system. Download, run.
-  The EXE embeds its own Node runtime, version 18.5.0. That is the
-  runtime inside the binary, even though the npm package asks for
-  Node >= 22. Features that need a newer Node are unavailable inside
-  the EXE.
-- **Android:** the APK. Install it on your phone. JavaScript legs
-  only — there is no python3 on Android.
+- **Windows, Linux, macOS:** the executable for your system. It
+  embeds its own Node runtime, version 18.5.0 — that is the runtime
+  inside the binary, even though the npm package asks for
+  Node >= 22. Features that need a newer Node are unavailable
+  inside the executable; `iroh capabilities` lists which.
+- **Android:** the APK. Install it on your phone. Debug-signed,
+  arm64 only, side-load only. JavaScript legs run in-app; the
+  Python, C++, IrohScript and BASIC legs need a laptop node on the
+  same local network (see "Phone as server" below).
 
 Or install from source (needs Node >= 22):
 
@@ -67,28 +89,15 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 822 tests: 544 Node + 25 Python + 9 C++ + 244 IrohScript/BASIC
+npm test            # 921 tests: 635 Node + 25 Python + 9 C++ + 252 IrohScript/BASIC
 ```
 
 The Python client installs with `pip install -e python/`. The C++
 client is a single header — just `#include "iroh.hpp"`.
 
 Works offline — no network required. Nothing in the app or the
-binaries phones home, checks for updates, or downloads at first run.
-The APK manifest does not even request internet permission.
-
-## Download — 1.1.1 patched (current)
-
-Direct links to the [v1.1.1 release](https://github.com/andyle777/IrohRedux/releases/tag/v1.1.1). These are the patched assets, re-uploaded to the existing release — no new version, no new tag.
-
-- [iroh-1.1.1-linux](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-linux) — Linux. The engine as a single executable, rebuilt from the patched tree. Includes `iroh serve` and `iroh node` — the laptop becomes a local node. JavaScript legs run standalone; Python, C++, IrohScript and BASIC legs need `python3` (and `g++` for C++).
-- [iroh-1.1.1-macos](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos) — macOS (Intel). Same engine, same legs.
-- [iroh-1.1.1-macos-arm64](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos-arm64) — macOS (Apple Silicon).
-- [iroh-1.1.1-win.exe](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-win.exe) — Windows.
-- [iroh-1.1.1.apk](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1.apk) — Android, versionCode 112. Debug-signed. Node ships as `libnode.so` (Fix B, targetSdk 34) — no more error=13 on Android 10+. JavaScript legs run in-app; the script legs delegate to a laptop node over the local network (the phone is a local server).
-- [iroh-1.1.1-ai-bundle.zip](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-ai-bundle.zip) — AI bundle. API reference, memory/state model, JSON schemas and samples, for AI agents to load and use the engine.
-
-Older releases (1.1.0, 1.0.1) are on the [Releases page](https://github.com/andyle777/IrohRedux/releases).
+binaries phones home, checks for updates, or downloads at first
+run. The APK manifest does not even request internet permission.
 
 ## Run it
 
@@ -180,141 +189,47 @@ Full protocol: `SERVER.md`.
 
 Honest limits, in one place.
 
-- **Android:** JavaScript legs only. No python3, no g++ on the
-  phone, so Python, C++, IrohScript and BASIC cannot run there.
-  The app says so on its status line. A connected laptop node
-  (`iroh node`) can run those legs for the phone over the local
-  network instead — see `SERVER.md`.
+- **Android:** JavaScript legs only on the phone itself. No
+  python3, no g++ on Android, so Python, C++, IrohScript and
+  BASIC cannot run there. The app says so on its status line. A
+  connected laptop node (`iroh node`) can run those legs for the
+  phone over the local network instead — see `SERVER.md`.
 - **Phone server:** the APK starts `iroh serve` on port 8471 on
   the local network only. No internet is needed or used. A leg no
   connected node can run returns an honest error (HTTP 503),
   never a faked result.
-- **Windows, Linux, macOS EXEs:** the bundled runtime is Node
-  18.5.0. The npm package requires Node >= 22. Inside the EXE,
-  the older runtime is the limit.
+- **Windows, Linux, macOS executables:** unsigned, and the
+  bundled runtime is Node 18.5.0 while the npm package requires
+  Node >= 22. Inside the executable, the older runtime is the
+  limit; `iroh --version` and `iroh doctor` report it plainly.
 - **Python, C++, IrohScript, BASIC legs:** need python3 (and g++
-  for C++) on the machine. The JavaScript legs run fully standalone.
+  for C++) on the machine. The JavaScript legs run fully
+  standalone.
 - **APK:** arm64 only, debug-signed (side-load only; a rebuild on
-  another machine forces an uninstall first). The bundled Node
-  is v26.13.1 and the binary is 16 KB page safe (measured: PT_LOAD
-  alignment 0x4000).
-- **IrohScript:** the conditional `LOOP <Bool-expr> ... END` runs
-  and traces since Amendment A1 (2026-11-21): test-first like IF,
-  one LOOP_TEST per test plus one LOOP_ENTER per loop instance, so
-  `HOT_LOOP` and `ZERO_ITERATION_LOOP` do fire for IrohScript. The
-  legacy bare `LOOP ... END` has no exit rule in the spec and still
-  errors when executed. The lowering patch (Amendment A2, same day)
-  took the rest: the conditional LOOP goes to JavaScript as `while`
-  in `translate()` and `compileIrohscript()`, and a JavaScript
-  `while` comes back as `LOOP <Bool> ... END LOOP`. The for-desugar
-  patch (Amendment A3, later still) took the for-loop too: a
-  JavaScript `for` desugars into the init statement, `LOOP <test>`
-  (True when there is no test), the body, the update statement and
-  `END LOOP` — the JavaScript definition of the construct, so the
-  init-once/test-before-body/update-after-body ordering is exact;
-  and since the flag patch (Amendment A5, 2026-11-22) a JavaScript
-  do-while lowers too, through a minted Bool flag (`LET
-  __do_while_flag_N : Bool = TRUE`, `LOOP <flag>`, the body,
-  `<flag> = <test>`, `END LOOP` — the body runs once before the
-  first test either way, and the test runs once per pass, so
-  runs match the JavaScript exactly; the minted name is checked
-  against the program's identifier set so it cannot collide). The
-  for-of patch (Amendment A6, same day) unrolls the literals: a
-  JavaScript `for-of` over an array or string literal lowers to
-  one pass per item (the first pass declares the loop variable,
-  later passes re-assign it — the flat-scope re-binding the
-  for-desugar makes), because the language has no array type at
-  all; a runtime iterable stays a loud stub, and `for-in` stays a
-  loud stub on every leg by design (objects are outside every v1
-  target surface).
-- **BASIC:** GOTO has no event category, so GOTO loops are invisible
-  in the trace (FOR/NEXT is the observable loop). DIM and array
-  reads have no events either. The WHILE/WEND patch (Amendment A4,
-  same day as A3) opens the classic column: a JavaScript `while`
-  lowers to `WHILE ... WEND` and back, round-trip tested through
-  the interpreter, and a BASIC WHILE program rides every translate
-  leg — JavaScript `while`, Python `while`, the IrohScript `LOOP`
-  and C++ `while` (the nested WHILE/WEND round trip and the
-  compiled-and-run C++ leg both have execution tests). The one
-  loud stub: a call inside a while condition — the WHILE line is
-  re-tested every pass and cannot carry the GOSUB a hoisted call
-  needs. The for-of patch (Amendment A6, 2026-11-22) opens the
-  array walk too: a JavaScript `for-of` over an inline array
-  literal mints a hidden `DIM` and walks it `FOR/NEXT`, a variable
-  declared with an array literal rides its own `DIM` (a
-  translate-time fact — the bootstrap has no LEN at runtime, so
-  a reassigned or unknown iterable is a loud stub), calls inside
-  the literal ride the GOSUB lifts, and a string literal unrolls
-  one pass per character. The same amendment fixed a silent
-  divergence on the C++ column: a string literal in a range-for
-  decays to a char array whose walk included the NUL terminator;
-  it is now wrapped in `std::string`, with an execution test
-  that would catch the stray byte. The GOTO lowering (Amendment
-  A7, same day) closes the stub the BASIC leg always named as
-  its follow-up: a program containing a GOTO lowers its mainline
-  to a program-counter dispatch machine (`__pcw: while (true)
-  switch (__pc)`, one case per basic block, a case at every valid
-  target's line slot — exactly how basic.py's interpreter walks
-  its slots). Backward jumps, the IF GOTO shortcut, GOTO out of
-  a loop, and re-entered loop headers all round-trip against
-  the interpreter; a GOTO into a loop body, into a GOSUB
-  subroutine, or inside a subroutine stays a loud stub. The
-  single-namespace patch (Amendment A8, same day) makes a GOSUB
-  body's variables program-wide, exactly as the interpreter keeps
-  them: a name first declared inside a subroutine hoists to a
-  program-level `var` initialized 0 (or `""` for string names, how
-  an untouched BASIC read evaluates), so a subroutine write is
-  visible to the mainline and the dispatch machine alike, and a
-  counter persists across calls. GOSUB-free programs keep the
-  legacy straight-line output, byte for byte. The unwritten-read
-  patch (Amendment A9, same day) gives reads of never-written
-  variables their BASIC default: a not-yet-declared name read in
-  an expression hoists to a program-level `var` initialized 0
-  (or `""` for strings), and a self-referential first
-  `LET A = A + 1` or `FOR I = I TO 2` does the same, so the
-  lowering matches the interpreter instead of crashing (or
-  running zero passes); each hoisted read carries a named report
-  note, and programs with no unwritten reads keep the previous
-  output byte for byte. On the
-  Python leg the value-parity patches (Amendment A10, same day)
-  heal the two silent wrong-output classes the adversarial
-  battery found: a `&&` / `||` now prints its operand value
-  ("0" or "1", not "false" / "true"; homogeneous real booleans
-  still print true/false byte for byte), and a division keeps
-  its VALUE JS-shaped through the value-level `__iroh_jsdiv`
-  helper (the `__iroh_jsmod` doctrine): `6 / 2` prints "3" not
-  "3.0", the stray float-ness no longer leaks into `f * 2`, and
-  `1e22 / 10` prints "1e+21" exactly like JS. Programs without
-  these shapes keep their previous output byte for byte, and
-  the C++ leg is untouched. And the nested-FOR flat-scope
-  patch (Amendment A11, same day): the inner FOR's loop variable
-  hoists to a program-level var instead of a block-scoped `let`
-  inside the enclosing loop body, so a read after the loops
-  (PRINT I; J) prints the flat value ("43") exactly like the
-  interpreter instead of crashing with ReferenceError, and a
-  self-referential inner bound (FOR J = J TO 2) keeps its flat
-  value across outer passes. The GOSUB and GOTO-machine paths
-  already kept flat scope; programs without a nested FOR keep
-  their emitted code and report byte for byte. And the nested
-  block flat-scope patch (Amendment A12, same day): a LET, DIM
-  or INPUT first declared inside a loop or IF body gets the same
-  treatment - the name hoists to a program-level var and the
-  site becomes a bare assignment, so `FOR A` / `LET X = A` /
-  `NEXT A` / `PRINT X` prints the interpreter's flat value ("2")
-  instead of crashing with ReferenceError, and the same holds for
-  a DIM ("20"), an INPUT ("7,9,9"), a WHILE body ("5"), an IF
-  THEN branch ("5") and a string LET ("n2"). And the
-  print-parity pass (Amendment A13, same day): a printed or
-  stored boolean emits as a ternary to 1/0 and prints "1"/"0"
-  like the interpreter's format_value instead of JavaScript
-  "true"/"false"; the ',' separator between PRINT values appends
-  one space instead of a tab; a trailing ';' or ',' holds the
-  line open like basic.py's pending buffer, completing at the
-  next line-ending PRINT or a prompted INPUT and flushing at the
-  end of the run, in the mainline and inside the GOTO dispatch
-  machine alike; and a folded +/- item in a glued PRINT is
-  parenthesized so `PRINT "a"; 1 + 2` prints "a3" (the old join
-  printed "a12") and `PRINT "a"; 1 = 1` prints "a1".
+  another machine forces an uninstall first). Node runs from the
+  native library directory as `libnode.so` (bundled Node
+  v26.13.1); the binary is 16 KB page safe (PT_LOAD alignment
+  0x4000). minSdk 24, targetSdk 34.
+- **Windows and macOS executables** are verified structurally
+  (correct PE / Mach-O format for their targets). The Linux
+  executable is the one verified by running it.
+- **IrohScript:** conditional `LOOP <Bool-expr> ... END` runs and
+  traces; the legacy bare `LOOP ... END` has no exit rule in the
+  spec and still errors when executed. JavaScript `for`, `while`
+  and `do-while` lower to IrohScript loops; `for-of` over an
+  array or string literal unrolls per item, and a runtime
+  iterable is a loud stub. `for-in` is a loud stub on every leg
+  by design (objects are outside every v1 target surface).
+  Detail: `CHANGELOG.md`, Amendments A1–A6.
+- **BASIC:** GOTO has no event category, so GOTO loops are
+  invisible in the trace (FOR/NEXT is the observable loop). DIM
+  and array reads have no events either. JavaScript `while`
+  lowers to `WHILE ... WEND` and back; GOTO programs lower to a
+  program-counter dispatch machine; GOSUB variables are
+  program-wide; unwritten reads take their BASIC defaults. A call
+  inside a WHILE condition, a GOTO into a loop body or into a
+  subroutine, and a reassigned `for-of` iterable stay loud stubs.
+  Detail: `CHANGELOG.md`, Amendments A4–A13.
 - **Translate:** `translate()` runs the program for type evidence
   by default (pass `options.evidence: "none"` to skip it). The
   report carries a `verify` block saying whether the emitted
@@ -326,26 +241,25 @@ Honest limits, in one place.
 
 ## Releases
 
-Newest first. Hashes live on the release page, not in this file.
+Newest first. Hashes for the current release are in the Download
+section above; older hashes live on the release pages.
 
-- **1.1.1 (patched, 20 Nov 2026) — this tree.** Same version,
-  patched in place: no 1.1.2, no version bump. The Python
-  translator no longer emits f-strings for template literals
-  (concatenation instead — the old output was a SyntaxError on
-  Python 3.9–3.11 while the report said ok). Every translate
-  result carries a `verify` block. The APK runs its Node runtime
-  from the native library directory (the old build could not
-  start on Android 10+: error=13, Permission denied). The
-  desktop EXEs are rebuilt from the patched engine. The AI bundle
-  is regenerated from the patched engine, with a per-file hash
-  manifest and a memory-model note. `iroh --version` prints the
-  version, the dist hash, and the runtime actually embedded. The
-  phone is now a local server (`iroh serve`, port 8471) and a
+- **1.1.1 (patched, 20 Nov 2026) — the current release.** Same
+  version, patched in place: no 1.1.2, no version bump. The APK
+  runs its Node runtime from the native library directory (the
+  original build could not start on Android 10+: error=13,
+  Permission denied). The Python translator no longer emits
+  f-strings or other unparsable output for template literals
+  (concatenation instead). Every translate result carries a
+  `verify` block. The desktop executables are rebuilt from the
+  patched engine. The AI bundle is regenerated from the patched
+  engine, with a per-file hash manifest. `iroh --version` prints
+  the version, the dist hash, and the runtime actually embedded.
+  The phone is a local server (`iroh serve`, port 8471) and a
   laptop joins it as a node (`iroh node`) to run the legs the
-  phone cannot — see `SERVER.md`. The perceptron weights are now
-  defined by `personality-matrix.json`, and the AI bundle includes a
-  read-only SQLite memory catalog. 822 tests (544 Node + 25 Python
-  + 9 C++ + 244 IrohScript/BASIC).
+  phone cannot. The perceptron weights are defined by
+  `personality-matrix.json`, and the AI bundle includes a
+  read-only SQLite memory catalog.
 - **1.1.1 (20 Nov 2026) — the patch.** The trace memory release:
   a finished trace releases its Stage (a 500,013-event trace now
   leaves a 472,976-byte residual heap, down from ~68 MB). Plus
@@ -361,14 +275,23 @@ Newest first. Hashes live on the release page, not in this file.
   live wire, and the redo audit pass (five fresh bugs fixed,
   ES2026 probe fix folded in). 649 tests.
 - **1.0.1 (20 Nov 2026) — the solid base.** The audit-and-patch
-  pass: every known limitation re-read and
-  re-probed, the real bugs fixed. 348 tests.
+  pass: every known limitation re-read and re-probed, the real
+  bugs fixed. 348 tests.
+
+Development continues on `master` under the same 1.1.1 version
+label: the five-language translator port was completed there
+(9 Dec 2026) and CI was fixed (10 Dec 2026). Master is verified
+at 921 tests (635 Node + 25 Python + 9 C++ + 252 IrohScript/BASIC,
+last full run recorded by `iroh doctor`, 10 Dec 2026). The
+release binaries above are built from the 1.1.1 patched tree, not
+from master; each binary reports its own engine dist hash via
+`iroh --version`.
 
 ## Compatibility table
 
 Dated 20 Nov 2026. "Present" means the defect is in that
 generation as shipped; "patched" means fixed in the 1.1.1 patched
-rebuild (same version, this tree). The machine-readable form is
+rebuild (same version). The machine-readable form is
 `generations.json` in this repo.
 
 | Defect | 1.0.1 | 1.1.0 | 1.1.1 | 1.1.1 patched |
@@ -411,7 +334,7 @@ available offline across the supported language legs.
 
 ## Credits
 
-- **Samus Aran** — Andy's Muse AI agent. Built and verified IrohRedux 0.4.0–1.1.1 and the 1.1.1 patch: the tracers, translator, AI analysis, synthesiser, server/node, the 699 tests, and these docs.
+- **Samus Aran** — Andy's Muse AI agent. Built and verified IrohRedux 0.4.0–1.1.1 and the 1.1.1 patch: the tracers, translator, AI analysis, synthesiser, server/node, and these docs.
 - **Aether-7** — Andy's iLands AI agent. Found the D1/D2 defects by running the release, wrote the Fix Spec and the fix ledger, built the bridge APK, and runs the 28-drill gate.
 - **Andy Le (andyle777)** — owns the fork and the design: IrohScript 3.0, the rework, the patch direction.
 
@@ -426,20 +349,30 @@ fact here disagrees with a prose paragraph above, this section wins
 
 ## Engine identity
 
-- Engine: IrohRedux 1.1.1 (patched in place, 20 Nov 2026).
-  No 1.1.2. No version bump.
-- `dist/iroh-node.js` SHA-256:
-  `57e042c374ccc377b4250631fee507bda4bffda94ed9776ca168e09d7f48a46a`
+- Engine: IrohRedux 1.1.1. The version label has not moved since
+  20 Nov 2026; three builds carry it, and they are not the same
+  code. Check the dist hash before assuming which one you hold.
+  - Release binaries (patched build): engine dist `iroh-node.js`
+    SHA-256 prefix `3650052798f7`, as the binary itself reports
+    via `iroh --version`.
+  - Source on `master` (commit d36589e1): `dist/iroh-node.js`
+    SHA-256
+    `251beea1cb8f2d606981959570214c6d86d9959b228eca25b1a111d3559909d1`.
 - The dist is self-contained: the parser and codegen dependencies
   (acorn, acorn-walk, astring) are bundled in, not `require`d at
   runtime. A fresh source checkout runs the CLI with no npm install,
   so a restricted AI sandbox needs nothing but Node on PATH:
   `node cli/iroh.js program.js --analyze`
-- `iroh --version` prints `iroh 1.1.1 (engine dist iroh-node.js
-  57e042c374cc, runtime node v18.5.0)` inside a packaged binary
-  (runtime is the embedded Node; on npm it is the local node).
+- `iroh --version` prints one line: version, dist hash, embedded
+  runtime. Inside a packaged binary the runtime is the embedded
+  Node 18.5.0; on npm it is the local node.
 - `iroh doctor` prints the dist hashes, the toolchains, the last
   test run, and the leg capabilities.
+- Test counts: master, 921 total (635 Node + 25 Python + 9 C++ +
+  252 IrohScript/BASIC), 0 failed, last full run 10 Dec 2026 as
+  recorded by `iroh doctor`. The 1.1.1 patched tree was verified
+  at 822 tests (544 Node + 25 Python + 9 C++ + 244
+  IrohScript/BASIC).
 
 ## Legs and artifacts
 
@@ -456,10 +389,12 @@ on the machine (`python3` on PATH, `g++` on PATH).
 
 - EXE embedded runtime: Node 18.5.0 (pkg 5.8.1, node18 targets).
   npm package requires Node >= 22. The two numbers are different
-  on purpose; the binary reports the one it runs.
-- APK: arm64 only, debug-signed, minSdk 24, targetSdk 34.
-  Node runs from `nativeLibraryDir` as `libnode.so` (bundled Node
-  v26.13.1, from the Termux build).
+  on purpose; the binary reports the one it runs. The Windows and
+  macOS executables are verified structurally only; the Linux
+  executable is run-verified.
+- APK: arm64 only, debug-signed, minSdk 24, targetSdk 34,
+  versionCode 112. Node runs from `nativeLibraryDir` as
+  `libnode.so` (bundled Node v26.13.1, from the Termux build).
 - Works offline — no network required. No artifact phones home,
   checks for updates, or downloads at first run. The APK manifest
   requests no permissions. Online availability changes nothing:
@@ -558,7 +493,7 @@ why a missing field must never be read as `total`.
 | javascript | 30 | all categories (the full engine) |
 | python | 6 | ASSIGN, CATCH, CALL, FUNCTION, IF, LOOP |
 | cpp | 2 | CALL, FUNCTION |
-| irohscript | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP (LOOP since Amendment A1) |
+| irohscript | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP |
 | basic | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP |
 
 ## Findings cap
