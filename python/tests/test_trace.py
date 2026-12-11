@@ -230,6 +230,26 @@ class TestTracer(unittest.TestCase):
         second = _events_of(code)
         self.assertEqual(first, second)
 
+    def test_ctypes_structure_class_body(self):
+        # Regression: the AST hooks are injected as bare names into the
+        # target program; when they carried a ``__`` prefix, CPython
+        # name-mangled them inside class definitions and any class-body
+        # assignment died with NameError (_ClassName__iroh_assign) —
+        # a ctypes.Structure subclass with _fields_ was the case that
+        # surfaced it. The trace must complete, the class must work,
+        # and the class-body ASSIGN hook must have fired.
+        events = _events_of(
+            "import ctypes\n"
+            "class Point(ctypes.Structure):\n"
+            "    _fields_ = [(\"x\", ctypes.c_int), (\"y\", ctypes.c_int)]\n"
+            "\n"
+            "p = Point(3, 4)\n"
+            "total = p.x + p.y\n"
+        )
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e.get("name") == "_fields_"]
+        self.assertEqual(len(assigns), 1)
+
 
 class TestClient(unittest.TestCase):
     def test_trace_python_via_cli(self):

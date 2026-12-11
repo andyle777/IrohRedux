@@ -149,9 +149,18 @@ def _emit(event, category, trigger, hash_, indent=None, **fields):
 # ---------------------------------------------------------------------------
 # AST hooks (called from the instrumented program; defined here so their
 # frames carry this file's name and settrace ignores them)
+#
+# The hook names carry ONE leading underscore on purpose. The
+# instrumenter inserts calls to them as bare names into the target
+# program's AST; a ``__``-prefixed name textually inside a class
+# definition is name-mangled by CPython to ``_ClassName__iroh_*``,
+# which is not in the injected globals — so any assignment, if-test,
+# loop or except handler inside a class body or method (a
+# ctypes.Structure subclass is the canonical case) died with
+# NameError before this rename. Do not "tidy" them back to ``__``.
 # ---------------------------------------------------------------------------
 
-def __iroh_loop_test(hash_, value):
+def _iroh_loop_test(hash_, value):
     _emit("LOOP_TEST", "LOOP", "test", hash_, value=bool(value), kind="While")
     if value and hash_ not in _entered_loops:
         _entered_loops.add(hash_)
@@ -159,7 +168,7 @@ def __iroh_loop_test(hash_, value):
     return value
 
 
-def __iroh_for_iter(hash_, iterable):
+def _iroh_for_iter(hash_, iterable):
     iterator = iter(iterable)
     while True:
         try:
@@ -174,17 +183,17 @@ def __iroh_for_iter(hash_, iterable):
         yield item
 
 
-def __iroh_if_test(hash_, value):
+def _iroh_if_test(hash_, value):
     _emit("IF_TEST", "IF", "test", hash_, value=bool(value), kind="If")
     return value
 
 
-def __iroh_catch(hash_):
+def _iroh_catch(hash_):
     _emit("CATCH_ENTER", "CATCH", "enter", hash_, kind="ExceptHandler")
     return None
 
 
-def __iroh_assign(hash_, name, value, op):
+def _iroh_assign(hash_, name, value, op):
     # value is the post-assignment value (read after the assignment
     # ran, so a failed assignment emits nothing). It matches the JS
     # plain-ASSIGN shape: object is the variable-name string, result
@@ -208,7 +217,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_While(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="__iroh_loop_test", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_loop_test", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("loop", node)), node.test],
             keywords=[],
         )
@@ -217,7 +226,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_For(self, node):
         self.generic_visit(node)
         node.iter = ast.Call(
-            func=ast.Name(id="__iroh_for_iter", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_for_iter", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("loop", node)), node.iter],
             keywords=[],
         )
@@ -226,7 +235,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_If(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="__iroh_if_test", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_if_test", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("if", node)), node.test],
             keywords=[],
         )
@@ -236,7 +245,7 @@ class _Instrument(ast.NodeTransformer):
         self.generic_visit(node)
         hook = ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="__iroh_catch", ctx=ast.Load()),
+                func=ast.Name(id="_iroh_catch", ctx=ast.Load()),
                 args=[ast.Constant(value=self._hash("catch", node))],
                 keywords=[],
             )
@@ -250,7 +259,7 @@ class _Instrument(ast.NodeTransformer):
         # two assignments on one line do not collide.
         return ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="__iroh_assign", ctx=ast.Load()),
+                func=ast.Name(id="_iroh_assign", ctx=ast.Load()),
                 args=[
                     ast.Constant(value=_hash("assign:" + name, self.filename, node.lineno)),
                     ast.Constant(value=name),
@@ -449,11 +458,11 @@ def trace_code(code, filename="<iroh>", events=None):
             "__name__": "__main__",
             "__file__": filename,
             "__builtins__": __builtins__,
-            "__iroh_loop_test": __iroh_loop_test,
-            "__iroh_for_iter": __iroh_for_iter,
-            "__iroh_if_test": __iroh_if_test,
-            "__iroh_catch": __iroh_catch,
-            "__iroh_assign": __iroh_assign,
+            "_iroh_loop_test": _iroh_loop_test,
+            "_iroh_for_iter": _iroh_for_iter,
+            "_iroh_if_test": _iroh_if_test,
+            "_iroh_catch": _iroh_catch,
+            "_iroh_assign": _iroh_assign,
         }
         old_stdout = sys.stdout
         sys.stdout = sys.stderr
