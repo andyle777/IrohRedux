@@ -382,9 +382,9 @@ fact here disagrees with a prose paragraph above, this section wins
   Node 18.5.0; on npm it is the local node.
 - `iroh doctor` prints the dist hashes, the toolchains, the last
   test run, and the leg capabilities.
-- Test counts: master, 921 total (635 Node + 25 Python + 9 C++ +
-  252 IrohScript/BASIC), 0 failed, last full run 10 Dec 2026 as
-  recorded by `iroh doctor`. The 1.1.1 patched tree was verified
+- Test counts: master, 922 total (635 Node + 26 Python + 9 C++ +
+  252 IrohScript/BASIC), 921 passing with 1 pre-existing failure,
+  last full run 11 Dec 2026 as recorded by `iroh doctor`. The 1.1.1 patched tree was verified
   at 822 tests (544 Node + 25 Python + 9 C++ + 244
   IrohScript/BASIC).
 
