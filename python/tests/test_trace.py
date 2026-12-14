@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from iroh import trace_python, trace_python_file, scan_python  # noqa: E402
-from iroh.trace import trace_code, trace_file  # noqa: E402
+from iroh.trace import trace_code, trace_file, main  # noqa: E402
 
 
 def _events_of(code, **kwargs):
@@ -249,6 +249,111 @@ class TestTracer(unittest.TestCase):
         assigns = [e for e in events
                    if e["event"] == "ASSIGN" and e.get("name") == "_fields_"]
         self.assertEqual(len(assigns), 1)
+
+
+class TestArgv(unittest.TestCase):
+    """sys.argv: the tracer execs in-process, so it must hand the
+    program its own vector. Before the argv parameter existed the
+    program saw the *host's* argv — an argv-driven CLI read the
+    tracer's arguments, found no command it recognised, and exited 2
+    without doing any work (the retrieve.py scan artifact)."""
+
+    # The retrieve.py shape: main(sys.argv), a query command that
+    # loops over its words, return 2 for a missing/unknown command.
+    _CLI_TARGET = (
+        "import sys\n"
+        "\n"
+        "def main(argv):\n"
+        "    if len(argv) < 2:\n"
+        "        return 2\n"
+        "    if argv[1] == 'query':\n"
+        "        total = 0\n"
+        "        for w in argv[2:]:\n"
+        "            total += len(w)\n"
+        "        return 0\n"
+        "    return 2\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(main(sys.argv))\n"
+    )
+
+    def _write_target(self, code=None):
+        f = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+        f.write(self._CLI_TARGET if code is None else code)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def _seen_argv(self, events):
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e["name"] == "seen"]
+        self.assertEqual(len(assigns), 1)
+        return assigns[0]["value"]
+
+    def test_argv_identity(self):
+        events = _events_of("import sys\nseen = list(sys.argv)\n",
+                            argv=["prog.py", "query", "x"])
+        self.assertEqual(self._seen_argv(events), ["prog.py", "query", "x"])
+        # Default for a file run: [filename], the vector
+        # `python3 prog.py` hands the program.
+        events = _events_of("import sys\nseen = list(sys.argv)\n",
+                            filename="prog.py")
+        self.assertEqual(self._seen_argv(events), ["prog.py"])
+        # Default for a -c run: ["-c"], CPython's convention there.
+        events = _events_of("import sys\nseen = list(sys.argv)\n")
+        self.assertEqual(self._seen_argv(events), ["-c"])
+
+    def test_argv_restored(self):
+        before = sys.argv
+        snapshot = list(sys.argv)
+        _events_of("import sys\nseen = list(sys.argv)\n",
+                   argv=["prog.py", "query", "x"])
+        self.assertIs(sys.argv, before)
+        self.assertEqual(sys.argv, snapshot)
+        # Restored even when the program exits mid-run: the swap
+        # lives in the same finally as settrace/stdout/path.
+        events, error = trace_code("import sys\nsys.exit(3)\n",
+                                   argv=["prog.py"])
+        self.assertEqual(error["name"], "SystemExit")
+        self.assertIs(sys.argv, before)
+
+    def test_argv_driven_cli_shape(self):
+        name = self._write_target()
+        # With an explicit argv the traced run does the command's
+        # work — before the fix this was impossible: the program saw
+        # the tracer's argv and exited 2 at the door.
+        events, error = trace_file(name, argv=[name, "query", "hello"])
+        self.assertIsNone(error)
+        self.assertTrue(any(e["event"] == "LOOP_ENTER" for e in events))
+        # With no argv the SystemExit 2 is the program's *own*
+        # no-command exit — exactly what bare `python3 prog.py`
+        # does — pinned here as correct behaviour, not a tracer
+        # error.
+        events, error = trace_file(name)
+        self.assertEqual(error, {"name": "SystemExit",
+                                 "message": "exit code 2"})
+
+    def test_cli_passthrough(self):
+        import contextlib
+        import io
+        name = self._write_target()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main([name, "query", "x"])
+        self.assertEqual(rc, 0)
+        lines = [json.loads(l) for l in out.getvalue().splitlines()
+                 if l.strip()]
+        self.assertEqual(lines[-1], {"type": "result", "value": None})
+        # Tracer flags before the file still parse, and a target
+        # flag after the file reaches the program (REMAINDER does
+        # not hand it to the tracer's argparse).
+        dash = self._write_target(
+            "import sys\n"
+            "sys.exit(0 if sys.argv[1:] == ['--flag'] else 2)\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--events", "ALL", dash, "--flag"])
+        self.assertEqual(rc, 0)
 
 
 class TestClient(unittest.TestCase):

@@ -428,13 +428,22 @@ def _trace(frame, event, arg):
 # Running
 # ---------------------------------------------------------------------------
 
-def trace_code(code, filename="<iroh>", events=None):
+def trace_code(code, filename="<iroh>", events=None, argv=None):
     """Trace Python ``code``; returns (events, error).
 
     ``events`` is a list of event dicts in the CLI's JSONL shape.
     ``error`` is None on success, else {"name": ..., "message": ...}.
     The program runs in-process; its stdout is redirected to stderr
     while it runs so the caller's stdout stays a clean event channel.
+
+    ``argv`` is the argument vector the program sees as ``sys.argv``
+    while it runs; the host's ``sys.argv`` is restored afterwards.
+    The default is ``[filename]`` — the vector CPython gives
+    ``python3 prog.py`` — or ``["-c"]`` when filename is ``"<iroh>"``,
+    matching CPython's ``python3 -c`` convention. (Before this
+    parameter existed the program saw the *host's* argv, so an
+    argv-driven CLI read the tracer's own arguments, found no command
+    it recognised, and typically exited 2 without doing any work.)
     """
     global _wanted, _depth, _stack, _entered_loops, _target_filename, _out
     global _suspended, _raised
@@ -479,11 +488,25 @@ def trace_code(code, filename="<iroh>", events=None):
             if prog_dir not in sys.path:
                 sys.path.insert(0, prog_dir)
                 inserted_path = True
+        # Same story for sys.argv: CPython hands the program its own
+        # vector (argv[0] the script path as given, the rest the
+        # program's arguments), but the tracer execs in-process, so
+        # swap the vector in for the run and restore the host's in
+        # the finally below — otherwise an argv-driven program reads
+        # the tracer's arguments instead of its own.
+        old_argv = sys.argv
+        if argv is not None:
+            sys.argv = list(argv)
+        elif filename == "<iroh>":
+            sys.argv = ["-c"]
+        else:
+            sys.argv = [filename]
         try:
             exec(compiled, globs)
         finally:
             sys.settrace(old_trace)
             sys.stdout = old_stdout
+            sys.argv = old_argv
             if inserted_path and prog_dir in sys.path:
                 sys.path.remove(prog_dir)
     except SystemExit as exc:
@@ -513,11 +536,16 @@ class _ListWriter:
         pass
 
 
-def trace_file(path, events=None):
-    """Trace the Python file at ``path``; same return as :func:`trace_code`."""
+def trace_file(path, events=None, argv=None):
+    """Trace the Python file at ``path``; same return as :func:`trace_code`.
+
+    ``argv`` is threaded through to :func:`trace_code`; the default
+    there gives the program ``[path]``, the vector ``python3 path``
+    would hand it.
+    """
     with open(path, "r", encoding="utf-8") as handle:
         code = handle.read()
-    return trace_code(code, filename=path, events=events)
+    return trace_code(code, filename=path, events=events, argv=argv)
 
 
 def _print_error(error):
@@ -528,13 +556,22 @@ def _print_error(error):
 
 
 def main(argv=None):
-    """CLI entry point: ``python3 -m iroh.trace [--events ...] prog.py``."""
+    """CLI entry point: ``python3 -m iroh.trace [--events ...] prog.py [args...]``.
+
+    Everything after the file is the traced program's own argument
+    vector (argparse.REMAINDER), so tracer flags must come *before*
+    the file: ``python3 -m iroh.trace --events ALL prog.py --flag``
+    traces prog.py with ``sys.argv == ["prog.py", "--flag"]``.
+    """
     import argparse
 
     parser = argparse.ArgumentParser(
         prog="iroh.trace",
         description="Trace a Python program; stream JSONL events on stdout.")
     parser.add_argument("file", nargs="?", help="Python file to trace")
+    parser.add_argument("args", nargs=argparse.REMAINDER,
+                        help="arguments for the traced program "
+                             "(everything after the file)")
     parser.add_argument("-c", dest="code", default=None,
                         help="Python code to trace (instead of a file)")
     parser.add_argument("--events", default="ALL",
@@ -554,6 +591,7 @@ def main(argv=None):
 
     if args.code is not None:
         code, filename = args.code, "<iroh>"
+        target_argv = None  # trace_code defaults -c runs to ["-c"]
     elif args.file is not None:
         try:
             with open(args.file, "r", encoding="utf-8") as handle:
@@ -563,11 +601,13 @@ def main(argv=None):
                           "message": "Cannot read %s: %s" % (args.file, exc)})
             return 1
         filename = args.file
+        target_argv = [args.file] + list(args.args)
     else:
         parser.print_usage(sys.stderr)
         return 2
 
-    events, error = trace_code(code, filename=filename, events=wanted)
+    events, error = trace_code(code, filename=filename, events=wanted,
+                               argv=target_argv)
     for event in events:
         sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
     if error is not None:
