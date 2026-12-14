@@ -36,11 +36,20 @@ test_translate_jsiroh: test_translate_jsiroh.cpp iroh_translate_js.hpp test_tran
 test_translate_dispatch: test_translate_dispatch.cpp iroh_translate_dispatch.hpp test_translate_dispatch_cases.h
 	$(CXX) $(CXXFLAGS) test_translate_dispatch.cpp -o test_translate_dispatch
 
+test_analyze: test_analyze.cpp iroh_analyze.hpp test_analyze_cases.h iroh.hpp
+	$(CXX) $(CXXFLAGS) test_analyze.cpp -o test_analyze
+
+test_analyze_trace: test_analyze_trace.cpp iroh_analyze.hpp test_analyze_trace_cases.h iroh.hpp
+	$(CXX) $(CXXFLAGS) test_analyze_trace.cpp -o test_analyze_trace
+
+test_neurons: test_neurons.cpp iroh_analyze.hpp test_neurons_cases.h iroh.hpp
+	$(CXX) $(CXXFLAGS) test_neurons.cpp -o test_neurons
+
 # Every test binary also depends on the shared headers, so an
 # edit there never leaves a stale binary behind.
 test_client test_filter test_trace test_translate test_translate_py test_translate_iroh test_translate_js test_translate_jscpp test_translate_jsiroh test_translate_dispatch: iroh.hpp iroh_translate.hpp
 
-test: test_client test_filter test_trace test_translate test_translate_py test_translate_iroh test_translate_js test_translate_jscpp test_translate_jsiroh test_translate_dispatch
+test: test_client test_filter test_trace test_translate test_translate_py test_translate_iroh test_translate_js test_translate_jscpp test_translate_jsiroh test_translate_dispatch test_analyze test_analyze_trace test_neurons
 	./test_client
 	./test_filter
 	./test_trace
@@ -51,8 +60,11 @@ test: test_client test_filter test_trace test_translate test_translate_py test_t
 	./test_translate_jscpp
 	./test_translate_jsiroh
 	./test_translate_dispatch
+	./test_analyze
+	./test_analyze_trace
+	./test_neurons
 
 clean:
-	rm -f example test_client test_filter test_trace test_translate test_translate_py test_translate_iroh test_translate_js test_translate_jscpp test_translate_jsiroh test_translate_dispatch
+	rm -f example test_client test_filter test_trace test_translate test_translate_py test_translate_iroh test_translate_js test_translate_jscpp test_translate_jsiroh test_translate_dispatch test_analyze test_analyze_trace test_neurons
 
 .PHONY: all test clean

@@ -113,3 +113,6 @@ cpp/test_translate_js
 cpp/test_translate_jscpp
 cpp/test_translate_jsiroh
 cpp/test_translate_dispatch
+cpp/test_analyze
+cpp/test_analyze_trace
+cpp/test_neurons

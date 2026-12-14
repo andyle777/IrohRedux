@@ -240,3 +240,79 @@ CHANGELOG entry.
   across all three second hops, the A4/A5 WHILE packs, the
   stopped-first-leg case, one direct leg through the dispatch,
   and the five validation throws.
+
+## Analyze a trace natively (C++ port, analyze slice 1)
+
+- `#include "iroh_analyze.hpp"` — a native port of
+  `analyze(events, options)` in `src/analyze.js`, complete:
+  all six finding types (HOT_LOOP, ZERO_ITERATION_LOOP,
+  DEEP_RECURSION, REPEATED_SEQUENCE, ONE_SIDED_BRANCH,
+  THROWING_PATH), the unclosed-frames note, and the full
+  toolkit scorecard (coverage with the per-tracer reachable
+  denominators, fidelity with source blind spots, overhead
+  with its stated denominator), plus the neuron it depends
+  on — `extractFeatures` / `classifyWindow` from
+  `src/neurons.js` with the trained default weights from
+  `personality-matrix.json` — and the category tables from
+  `src/labels.js`. The result is an `iroh::Json` in the JS
+  key order throughout; `analyzeJsonStringify` renders it
+  with ECMAScript number formatting, so the document matches
+  the JS oracle byte for byte on the battery. One subprocess
+  surface, per the translator slices' precedent:
+  `inspectSource` needs an acorn parse of `options.source`,
+  obtained from a node helper using the repo's own
+  `node_modules/acorn` under `src/utils.js` parse()'s exact
+  options (no module retry — a module source yields null
+  statements, as in JS); the statement/blind-spot walk itself
+  is native. The wrappers and `train()` follow in slice 2,
+  below.
+- `test_analyze.cpp` (in `make test`) checks the port
+  against 35 oracle-generated cases mirroring
+  `tests/analyze.test.js` — the full analysis document,
+  exactly — covering every finding code firing and not
+  firing, threshold boundaries and raised thresholds, the
+  scorecard's source/no-source pair, blind-spot counting,
+  the empty trace, unclosed and completed generators, and
+  the F4 coverage denominators for all five languages plus
+  an unknown one on hand-built event lists.
+
+## Analyze wrappers and perceptron training (C++ port, analyze slice 2)
+
+- Slice 2 completes the analyze module. `iroh_analyze.hpp`
+  gains the full perceptron (`Perceptron::defaultModel` /
+  `fromWeights`, `predictArray` / `predictFeatures`, and
+  `train()` — the classic in-order update with the zero-error
+  early stop, returning the update count; the label is read
+  off the four-decimal-rounded score, so a raw −0.00001 still
+  reads "hot", as in `src/neurons.js`) and the tracer-driver
+  wrappers `analyzeTrace` / `analyzeTraceAsync` /
+  `analyzeModule`, returning `{ events, result, analysis }`
+  with the analysis computed natively by slice 1's `analyze()`.
+  The tracer is the host facility, as acorn was for
+  `inspectSource`: a node helper runs the repo's own
+  `dist/iroh-node.js` and calls the real wrapper, so the
+  traced program's prints land on the helper's stderr exactly
+  as the JS wrappers redirect them — the port captures that
+  channel as the outcome's `programOutput`. Options travel as
+  JSON; the wrappers' plumbing (`options.analyze`, with
+  `source` defaulting to the traced code) is mirrored
+  natively.
+- `test_analyze_trace.cpp` (in `make test`) checks the
+  wrappers against 8 oracle-generated cases mirroring
+  `tests/analyze.test.js` — hot loop in one call, top-level
+  await, both stdout-discipline tests, the module, a raised
+  threshold and an explicit source through the wrapper. The
+  two stdout cases' event streams are not compared byte for
+  byte: a program that reads `process` gets a MEMBER_EXPR
+  event snapshotting the host process (argv, pid, loaded
+  modules), which no two host processes share — the JS
+  oracle asserts channel discipline only there, and the
+  battery mirrors it (result, program output, the full
+  analysis, and summary.events == events.length).
+- `test_neurons.cpp` (in `make test`) checks `train()` and
+  predict against oracle-generated expectations:
+  `tests/analyze.test.js`'s synthetic task learned from a
+  zero start (explicit and default arguments, one epoch,
+  retrain-after-convergence, twin determinism), object-form
+  samples through `featuresToArray`, a contradictory set
+  that never converges, and the rounded-score predict edge.
