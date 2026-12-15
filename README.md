@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-921%20of%20922%20passing-brightgreen.svg?style=flat-square" alt="921 of 922 tests passing" />
+  <img src="https://img.shields.io/badge/tests-924%20of%20924%20passing-brightgreen.svg?style=flat-square" alt="924 of 924 tests passing" />
 </p>
 
 <p align="center">
@@ -89,7 +89,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 922 tests: 635 Node + 26 Python + 9 C++ + 252 IrohScript/BASIC (921 passing; 1 pre-existing Node failure)
+npm test            # 924 tests: 630 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC (all passing)
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -235,6 +235,40 @@ Honest limits, in one place.
   report carries a `verify` block saying whether the emitted
   program was executed and what happened — `ran: null` means not
   attempted, never success.
+- **Translate — arithmetic (master, 15 Dec 2026):** division and
+  modulo in translated code now follow JavaScript semantics on
+  every leg: C++ division no longer truncates to integer
+  division, Python output computes `%` with the parentheses the
+  JS expression had, and Python-leg division by zero produces
+  ±Infinity / NaN like JS instead of raising — that last one
+  reverses the behaviour earlier versions of this README and
+  `API.md` documented. Two gaps remain: Python output still
+  raises on compound assignment by zero (`x /= 0`, `x %= 0`
+  bypass the helpers), and `1 / -0` prints Infinity where JS
+  gives −Infinity (Python cannot observe a zero's sign through
+  the emitted tokens).
+- **Translate — globals (master):** a function in translated
+  C++ can only use its parameters and its own locals. Top-level
+  variables are declared inside `main()` and functions are
+  emitted at file scope, so a function that references a
+  top-level `let`/`const`/`var` produces C++ that does not
+  compile — while the translate report still says `ok: true`
+  (the C++ leg has no compile verification; the first signal is
+  your own build). Structural limit of the emission layout, not
+  a localised bug. The Python leg reads top-level globals
+  correctly, but a function that *assigns* to one gets no
+  `global` declaration and dies with `UnboundLocalError`.
+- **Library stdout guard:** every module entry point
+  (`traceModule`, `analyzeModule`, `scanModule`,
+  `directModule`, and the library surface itself) now runs
+  program output onto stderr, so traced code cannot write onto
+  the caller's stdout (master, 15 Dec 2026). Accepted
+  limitation: the guard is process-global for the whole window
+  of an in-flight async call, so the caller's own stdout writes
+  during an in-flight `traceAsync` are redirected to stderr
+  too. The only known fix for that fails in the unsafe
+  direction (a lost async context could leak program output
+  onto the protected stdout), so the over-redirection stands.
 - **Scores:** every coverage number carries its own denominator.
   A C++ trace at 2 of 2 is complete, not 28 short. See the FOR AI
   section below for the per-language numbers.
@@ -244,6 +278,21 @@ Honest limits, in one place.
 Newest first. Hashes for the current release are in the Download
 section above; older hashes live on the release pages.
 
+- **Master (15 Dec 2026) — the analyze port and the defect
+  campaign.** Two landings. The C++ analyze engine port: the
+  `analyze()` findings engine runs natively, and the Python
+  tracer hands traced programs their own `sys.argv`. Then the
+  defect campaign, driven by an independent code review of the
+  tree: the stdout-guard family closed across every module
+  entry point, the tracer's VAR_INIT null-default fix, the
+  silent-mistranslation cluster (C++ integer division,
+  Python→JS `%` parentheses, `__iroh_jsmod` precision and
+  zero divisor, Python `/`-by-zero), 13 triage items, and the
+  params-hint conflict mask. These fixes are on `master` only
+  — the 1.1.1 release binaries below do not contain them.
+  Merged-tree suite: 924 tests, 0 failures (630 Node + 33
+  Python + 9 C++ + 252 IrohScript/BASIC), dist drift gate
+  green.
 - **Master (11 Dec 2026) — the tracer fix.** The Python tracer
   injected its hooks as `__iroh_*` names; CPython name-mangles
   double-underscore identifiers inside class bodies, so tracing
@@ -292,11 +341,12 @@ section above; older hashes live on the release pages.
 
 Development continues on `master` under the same 1.1.1 version
 label: the five-language translator port was completed there
-(9 Dec 2026), CI was fixed (10 Dec 2026), and the Python
-tracer's class-body name-mangling bug was fixed (11 Dec 2026).
-Master is verified at 922 tests (635 Node + 26 Python + 9 C++
-+ 252 IrohScript/BASIC; 921 passing, one pre-existing Node
-memory-catalog failure), last full run 11 Dec 2026. The
+(9 Dec 2026), CI was fixed (10 Dec 2026), the Python
+tracer's class-body name-mangling bug was fixed (11 Dec 2026),
+the C++ analyze engine was ported, and the defect campaign
+landed (15 Dec 2026). Master is verified at 924 tests
+(630 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC;
+924 passing, 0 failures), last full run 15 Dec 2026. The
 release binaries above are built from the 1.1.1 patched tree, not
 from master; each binary reports its own engine dist hash via
 `iroh --version`.
@@ -306,7 +356,10 @@ from master; each binary reports its own engine dist hash via
 Dated 20 Nov 2026. "Present" means the defect is in that
 generation as shipped; "patched" means fixed in the 1.1.1 patched
 rebuild (same version). The machine-readable form is
-`generations.json` in this repo.
+`generations.json` in this repo. The table covers release
+generations only: the 15 Dec 2026 master fixes (see Releases)
+are in no release generation and are not reflected here or in
+`generations.json`.
 
 | Defect | 1.0.1 | 1.1.0 | 1.1.1 | 1.1.1 patched |
 |---|---|---|---|---|
@@ -369,9 +422,9 @@ fact here disagrees with a prose paragraph above, this section wins
   - Release binaries (patched build): engine dist `iroh-node.js`
     SHA-256 prefix `3650052798f7`, as the binary itself reports
     via `iroh --version`.
-  - Source on `master` (commit d36589e1): `dist/iroh-node.js`
+  - Source on `master` (commit be37989a): `dist/iroh-node.js`
     SHA-256
-    `251beea1cb8f2d606981959570214c6d86d9959b228eca25b1a111d3559909d1`.
+    `1d7323eb411e4be0416d6a298758072e35f6fd3757008b240300fa461b9e2c13`.
 - The dist is self-contained: the parser and codegen dependencies
   (acorn, acorn-walk, astring) are bundled in, not `require`d at
   runtime. A fresh source checkout runs the CLI with no npm install,
@@ -382,9 +435,9 @@ fact here disagrees with a prose paragraph above, this section wins
   Node 18.5.0; on npm it is the local node.
 - `iroh doctor` prints the dist hashes, the toolchains, the last
   test run, and the leg capabilities.
-- Test counts: master, 922 total (635 Node + 26 Python + 9 C++ +
-  252 IrohScript/BASIC), 921 passing with 1 pre-existing failure,
-  last full run 11 Dec 2026 as recorded by `iroh doctor`. The 1.1.1 patched tree was verified
+- Test counts: master, 924 total (630 Node + 33 Python + 9 C++ +
+  252 IrohScript/BASIC), 924 passing with 0 failures,
+  last full run 15 Dec 2026 on the merged tree (commit be37989a). The 1.1.1 patched tree was verified
   at 822 tests (544 Node + 25 Python + 9 C++ + 244
   IrohScript/BASIC).
 
