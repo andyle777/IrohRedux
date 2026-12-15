@@ -388,6 +388,19 @@ test("set applies to a member assignment through appliedVia member", () => {
   assert.equal(out.directives[0].appliedVia, "member");
 });
 
+test("set applies to a member assignment on a function-valued object", () => {
+  // Functions hold properties like any other object; the member
+  // gate used to accept only typeof "object", so this directive
+  // silently never applied (result stayed 5, applied: false).
+  let out = Iroh.direct(
+    "function fn() { return 1; } fn.prop = 5; fn.prop;",
+    () => ({ type: "set", name: "fn.prop", value: 99 })
+  );
+  assert.equal(out.result, 99);
+  assert.equal(out.directives[0].applied, true);
+  assert.equal(out.directives[0].appliedVia, "member");
+});
+
 test("set applies to a compound member assignment", () => {
   let out = Iroh.direct(
     "let o = { a: 10 }; o.a += 5; o.a;",

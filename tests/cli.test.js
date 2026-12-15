@@ -160,6 +160,30 @@ test("CLI --direct runs top-level await from stdin", () => {
   assert.equal(result.value, 4950);
 });
 
+test("CLI --direct on a module file resolves its relative imports", () => {
+  // directOptions used to carry no filename, so a directed module's
+  // relative imports resolved against the tracer's temp directory
+  // and failed with "Cannot find module".
+  let fs = require("node:fs");
+  let os = require("node:os");
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-cli-direct-imports-"));
+  fs.writeFileSync(path.join(dir, "helper.mjs"), "export function answer() { return 42; }\n");
+  fs.writeFileSync(
+    path.join(dir, "main.mjs"),
+    "import { answer } from \"./helper.mjs\";\nexport const x = answer();\n"
+  );
+  try {
+    let proc = spawnSync(process.execPath, [CLI, path.join(dir, "main.mjs"), "--direct"], { encoding: "utf8" });
+    assert.equal(proc.status, 0, proc.stdout + proc.stderr);
+    let lines = proc.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    let result = lines.find((l) => l.type === "result");
+    assert.ok(result, "a result line closed the module run");
+    assert.deepEqual(result.value, { x: 42 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CLI --direct runs a .mjs module file", () => {
   let fs = require("node:fs");
   let os = require("node:os");

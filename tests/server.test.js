@@ -524,6 +524,81 @@ test("server: a job whose delivery the node never acts on is re-offered when the
   }
 });
 
+// Triage follow-up (2026-12-15): the re-offer above closed the
+// lost-delivery case but left a duplicate-execution exposure — a
+// node that RAN the job and lost only its result post polls again,
+// was re-offered the job, and ran it a second time; safety rested
+// on "the legs are pure" plus first-result-wins. lib/node.js now
+// remembers the outcomes it has produced and re-posts the stored
+// outcome on a re-offer instead of re-running. This test drives
+// the REAL node (a driver child that requires lib/node.js) with
+// one fault injected: the node's first POST /jobs/:id/result is
+// replaced by a request that fails before anything is sent — the
+// ran-but-lost-result case, deterministically. The job's Python
+// code appends a line to a counter file on every execution, so
+// the execution count is observable: the fixed node leaves
+// exactly one line; the old one left two.
+test("server+node: a job whose result post is lost is re-offered but NOT re-executed", async (t) => {
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 30000 });
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-node-reoffer-"));
+  let counter = path.join(dir, "counter.txt");
+  let driver = path.join(dir, "driver.js");
+  fs.writeFileSync(driver, [
+    "\"use strict\";",
+    "const http = require(\"node:http\");",
+    "const { EventEmitter } = require(\"node:events\");",
+    "const realRequest = http.request;",
+    "let sabotaged = false;",
+    "http.request = function (options, cb) {",
+    "  let p = options && options.path;",
+    "  if (!sabotaged && options && options.method === \"POST\" && typeof p === \"string\" && /^\\/jobs\\/[^/]+\\/result$/.test(p)) {",
+    "    sabotaged = true;",
+    "    let fake = new EventEmitter();",
+    "    fake.write = () => true;",
+    "    fake.destroy = () => {};",
+    "    fake.setTimeout = () => {};",
+    "    fake.end = () => { process.nextTick(() => fake.emit(\"error\", new Error(\"injected: result post lost\"))); };",
+    "    return fake;",
+    "  }",
+    "  return realRequest.apply(this, arguments);",
+    "};",
+    "const { runNode } = require(process.env.IROH_NODE_LIB);",
+    "runNode({ server: \"127.0.0.1:\" + process.env.IROH_TEST_PORT });",
+    "",
+  ].join("\n"));
+  let nodeProc = spawn(process.execPath, [driver], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: Object.assign({}, process.env, {
+      IROH_TEST_PORT: String(handle.port),
+      IROH_NODE_LIB: path.join(__dirname, "..", "lib", "node.js"),
+      IROH_TEST_COUNTER: counter,
+    }),
+  });
+  t.after(() => {
+    try { nodeProc.kill("SIGTERM"); } catch (e) { /* already gone */ }
+  });
+  t.after(() => handle.close());
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort */ } });
+  await waitFor(async () => {
+    let health = await request(handle.port, "GET", "/health");
+    return health.body.nodes === 1;
+  }, 15000, "node registration");
+  let code =
+    "import os\n" +
+    "with open(os.environ[\"IROH_TEST_COUNTER\"], \"a\") as f:\n" +
+    "    f.write(\"x\\n\")\n" +
+    "print(42)\n";
+  let outcome = await Promise.race([
+    request(handle.port, "POST", "/trace", { language: "python", code: code }),
+    new Promise((r) => setTimeout(() => r("timeout"), 45000)),
+  ]);
+  assert.notEqual(outcome, "timeout", "the trace never resolved — the re-offer recovery broke");
+  assert.equal(outcome.status, 200, JSON.stringify(outcome.body).slice(0, 300));
+  assert.notEqual(outcome.body.ranOn, "local");
+  let runs = fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").split("\n").filter(Boolean) : [];
+  assert.equal(runs.length, 1, "the job must execute exactly once; its lost result post is re-posted, not re-run (counter lines: " + runs.length + ")");
+});
+
 // Self-scan round 3, bug 9: lib/node.js parseServer split on ":"
 // and required exactly two parts, so --server ::1:8471 and
 // --server [::1]:8471 both threw, even though lib/serve.js accepts

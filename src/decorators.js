@@ -674,8 +674,14 @@ export function desugarDecorators(ast, patcher) {
       // keep their old path (a private key cannot be a computed
       // sequence): their decorator expressions still evaluate in
       // the private static block, in phase 2.
+      // An UNDECORATED accessor with a computed key takes the same
+      // path (with no decorator expressions in the sequence): its
+      // desugar builds a get/set pair, and without the temp the key
+      // expression was cloned into both elements and evaluated
+      // twice — once per element — where the spec evaluates a
+      // computed key once.
       let keyTemp = null;
-      if (!isPrivate && el.decorators.length > 0) {
+      if (!isPrivate && (el.decorators.length > 0 || (kind === "accessor" && computed))) {
         keyTemp = temp();
         let seqExprs = [];
         if (computed) {
@@ -824,11 +830,12 @@ export function desugarDecorators(ast, patcher) {
       // a decorated public element — it evaluates the key and the
       // decorator expressions once, in phase 1, in definition
       // order); the setter reads the key temp the sequence
-      // assigned. For an undecorated element the key is cloned
-      // (a plain name has no side effects). A key sequence is
-      // always computed (it needs brackets), even for a plain
-      // name — without them astring would emit `get (seq)()`,
-      // which is a syntax error.
+      // assigned. An undecorated accessor with a computed key has
+      // a key temp too (see the sequence construction above); only
+      // a plain undecorated key is cloned (a plain name has no
+      // side effects). A key sequence is always computed (it needs
+      // brackets), even for a plain name — without them astring
+      // would emit `get (seq)()`, which is a syntax error.
       let getterKey = el.key;
       let setterKey;
       let accComputed;

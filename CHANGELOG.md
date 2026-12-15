@@ -856,8 +856,8 @@ is now 348 tests (314 Node + 25 Python + 9 C++).
   is a double (plain `%` for ints); Python → JS emits the floored form
   `((l % r) + r) % r` and the old `noteOnce("mod", ...)` warning is
   gone — the warning was a confession, not a fix. Probed: `-5 % 3`
-  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives -1
-  (JS) / -1 (floored, same), `-5.5 % 2` gives -1.5 (JS) / 0.5
+  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives 2
+  (JS) / -1 (floored), `-5.5 % 2` gives -1.5 (JS) / 0.5
   (floored).
 - Numbers print like JS numbers now. `__iroh_jsnum(double)` in C++
   and `__iroh_jsnum(v)` in Python implement ECMAScript

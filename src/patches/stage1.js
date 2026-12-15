@@ -602,9 +602,11 @@ function tempifyPatternKey(key, computed, keyTemps) {
 // - steps: [{ key, computed }] member steps from the temp holding
 //   the whole init value (`{a: {b}}` gives b the steps [a, b]).
 // - guards: [{ value, after }] — one per AssignmentPattern default
-//   wrapping the binding, outermost last. The value is
-//   `(base-so-far ?? value)` once `after` steps have been applied,
-//   then the remaining steps apply on top, so nested defaults
+//   wrapping the binding, outermost last. The value is the
+//   base-so-far with the default substituted when — and only
+//   when — it is `undefined` once `after` steps have been applied
+//   (see patternBaseValue for the guard's shape), then the
+//   remaining steps apply on top, so nested defaults
 //   (`{a: {b = 2} = {}}`) each guard their own level instead of
 //   the outer default overwriting the inner one (the round-3.1
 //   follow-up: a single fallback slot let the outer Assignment-
@@ -684,6 +686,17 @@ function collectPatternBindings(pattern, base, out, keyTemps) {
 // applied at the level it guards — a guard with `after: k` wraps
 // the expression once k steps have been read, and a guard with
 // `after: 0` wraps the whole value, as before.
+//
+// A guard substitutes its default ONLY when the value it guards is
+// `undefined`: that is when a JS destructuring default fires. The
+// guard used to be a `??` wrap, but `??` also fires on `null`, so
+// `let {a = 1} = {a: null}` reported VAR_INIT 1 while the program
+// bound `null` (Live Test #1 defect D2). The guard is now an IIFE
+// in the objectRestValue idiom — ((v) => v === void 0 ? def : v)
+// (expr) — so the guarded expression is still evaluated exactly
+// once, the comparison is against `void 0` (immune to a user
+// binding named `undefined`), and the default expression is only
+// evaluated when it is actually taken.
 function patternBaseValue(tmp, binding) {
   let expr = {
     magic: true,
@@ -694,12 +707,53 @@ function patternBaseValue(tmp, binding) {
   let applyGuards = function(count) {
     for (let gi = 0; gi < guards.length; ++gi) {
       if (guards[gi].after === count) {
+        let guardParam = "$$irohGuard" + uid();
+        // A fresh node per slot (params / test / alternate): the
+        // tree walkers treat each node object as one tree position.
+        let guardIdent = function() {
+          return {
+            magic: true,
+            type: "Identifier",
+            name: guardParam
+          };
+        };
         expr = {
           magic: true,
-          type: "LogicalExpression",
-          operator: "??",
-          left: expr,
-          right: guards[gi].value
+          type: "CallExpression",
+          callee: {
+            magic: true,
+            type: "ArrowFunctionExpression",
+            id: null,
+            params: [guardIdent()],
+            body: {
+              magic: true,
+              type: "ConditionalExpression",
+              test: {
+                magic: true,
+                type: "BinaryExpression",
+                operator: "===",
+                left: guardIdent(),
+                right: {
+                  magic: true,
+                  type: "UnaryExpression",
+                  operator: "void",
+                  prefix: true,
+                  argument: {
+                    magic: true,
+                    type: "Literal",
+                    value: 0,
+                    raw: "0"
+                  }
+                }
+              },
+              consequent: guards[gi].value,
+              alternate: guardIdent()
+            },
+            generator: false,
+            async: false,
+            expression: true
+          },
+          arguments: [expr]
         };
       }
     }
@@ -1402,20 +1456,37 @@ STAGE1.ForStatement = function(node, patcher) {
 // head is marked magic, so the node links are clean); the caller
 // emits one DECLARE+INIT per binding per iteration around the
 // body. Returns null when the head binds no pattern identifiers.
+// An assignment-pattern head (`for ({a} of …)`, no declaration)
+// collects the same way: the language still destructures each
+// iteration value into the bindings before the body runs, so the
+// per-iteration DECLARE+INIT (whose value is the bound identifier)
+// applies unchanged. Without this the assignment head ran in
+// silence — the bindings changed every iteration and no VAR event
+// said so.
 function loopHeadBindings(node, patcher) {
   let left = node.left;
-  if (!left || left.type !== "VariableDeclaration" || left.declarations.length !== 1) return null;
-  let decl = left.declarations[0];
-  if (decl.id.type !== "ObjectPattern" && decl.id.type !== "ArrayPattern") return null;
+  let pattern = null;
+  let declClone = null;
+  if (left && left.type === "VariableDeclaration" && left.declarations.length === 1) {
+    let decl = left.declarations[0];
+    if (decl.id.type !== "ObjectPattern" && decl.id.type !== "ArrayPattern") return null;
+    pattern = decl.id;
+    declClone = cloneNode(decl);
+  } else if (left && (left.type === "ObjectPattern" || left.type === "ArrayPattern")) {
+    pattern = left;
+    declClone = cloneNode(left);
+  } else {
+    return null;
+  }
   let found = [];
-  collectPatternBindings(decl.id, [], found);
+  collectPatternBindings(pattern, [], found);
   if (found.length === 0) return null;
   let ihash = uBranchHash();
   patcher.nodes[ihash] = {
     hash: ihash,
     node: cloneNode(left)
   };
-  return { bindings: found, ihash: ihash, declClone: cloneNode(decl) };
+  return { bindings: found, ihash: ihash, declClone: declClone };
 }
 
 // Wrap a loop body with the per-iteration DECLARE+INIT statements

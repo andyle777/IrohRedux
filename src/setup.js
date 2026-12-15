@@ -1118,7 +1118,14 @@ function importTracedModule(iroh, run, options) {
 // "module"), filename (base path for relative imports). A parse error
 // rejects before running; a runtime error rejects with the events that
 // fired before it attached as error.events. Requires Node.js — in a
-// browser it rejects with a clear error.
+// browser it rejects with a clear error. The import itself goes
+// through withProgramOutputOnStderrAsync: a module runs as a real
+// .mjs file with full Node access, so without the guard its prints
+// (console, process.stdout.write, even fs.writeSync(1, …) through
+// its own node:fs import) land on the library caller's stdout raw —
+// the module entry points were the last unguarded ones (Live Test
+// #1 follow-up; analyzeModule/scanModule inherit the guard by
+// routing through here).
 export function traceModule(code, options) {
   options = options || {};
   let iroh = this;
@@ -1133,7 +1140,13 @@ export function traceModule(code, options) {
   } catch (e) {
     return Promise.reject(e);
   }
-  return importTracedModule(iroh, run, options);
+  // The guard is held until the import settles: the module's
+  // top-level code (top-level await included) has run by then, so
+  // the whole execution window is covered. Same accepted shape as
+  // traceAsync's guard — process-global across the run's awaits.
+  return withProgramOutputOnStderrAsync(function() {
+    return importTracedModule(iroh, run, options);
+  });
 };
 
 export function greet() {

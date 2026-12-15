@@ -30,7 +30,9 @@ What v1 does NOT see (stated plainly, not hidden): per-assignment
 events fire for simple Name targets only (``x = ...``, ``x += ...``,
 ``x: int = ...``) — tuple targets, attributes and subscripts are not
 instrumented (the JS engine's private-field and destructuring blind
-spots have a Python cousin). The ASSIGN event carries the
+spots have a Python cousin). A Name target chained with one of
+those (``a = o.x = 5``) still gets its event; only the non-Name
+targets are skipped. The ASSIGN event carries the
 post-assignment value; JS compound assignments carry the RHS instead,
 so the two differ for ``+=`` and friends. Comprehensions,
 ``async for`` and lambdas' bodies are not loop/branch instrumented.
@@ -255,13 +257,15 @@ class _Instrument(ast.NodeTransformer):
 
     def _assign_hook(self, node, name, op):
         # One hook statement after the assignment, reading the
-        # variable's new value. The hash carries the target name so
-        # two assignments on one line do not collide.
+        # variable's new value. The hash carries the target name and
+        # the statement's column so two assignments on one line —
+        # including two to the SAME name (`x = 1; x = 2`) — do not
+        # collide.
         return ast.Expr(
             value=ast.Call(
                 func=ast.Name(id="_iroh_assign", ctx=ast.Load()),
                 args=[
-                    ast.Constant(value=_hash("assign:" + name, self.filename, node.lineno)),
+                    ast.Constant(value=_hash("assign:" + name + ":" + str(node.col_offset), self.filename, node.lineno)),
                     ast.Constant(value=name),
                     ast.Name(id=name, ctx=ast.Load()),
                     ast.Constant(value=op),
@@ -272,17 +276,19 @@ class _Instrument(ast.NodeTransformer):
 
     def visit_Assign(self, node):
         self.generic_visit(node)
-        # Only simple Name targets: a tuple target, an attribute or a
-        # subscript needs a different read for each target, and the
-        # hook would have to re-evaluate the object — left
-        # uninstrumented (a documented blind spot, like JS
-        # destructuring).
+        # Only Name targets get a hook: a tuple target, an attribute
+        # or a subscript needs a different read for each target, and
+        # the hook would have to re-evaluate the object — those
+        # targets are left uninstrumented (a documented blind spot,
+        # like JS destructuring). A Name target in a MIXED chain
+        # (`a = o.x = 5`) is still hooked: its hook reads the name
+        # itself after the assignment, never the sibling target.
         names = []
         for target in node.targets:
             if target.__class__ is ast.Name:
                 names.append(target.id)
-            else:
-                return node
+        if not names:
+            return node
         return [node] + [self._assign_hook(node, n, "=") for n in names]
 
     def visit_AugAssign(self, node):
@@ -292,6 +298,7 @@ class _Instrument(ast.NodeTransformer):
         op = node.op.__class__.__name__
         opmap = {"Add": "+=", "Sub": "-=", "Mult": "*=", "Div": "/=",
                  "FloorDiv": "//=", "Mod": "%=", "Pow": "**=",
+                 "MatMult": "@=",
                  "LShift": "<<=", "RShift": ">>=", "BitOr": "|=",
                  "BitXor": "^=", "BitAnd": "&="}
         return [node, self._assign_hook(node, node.target.id, opmap.get(op, "+="))]

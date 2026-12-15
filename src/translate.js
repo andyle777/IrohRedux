@@ -261,6 +261,22 @@ function inferType(node, ctx) {
       let lt = inferType(node.left, ctx);
       let rt = inferType(node.right, ctx);
       if (lt === null || rt === null) return null;
+      if (op === "/" || op === "%") {
+        // JS "/" always yields a Number that may be fractional
+        // (1 / 3 is 0.333..., not 0), and "%" can yield NaN from
+        // integer operands alone (x % 0). Both are typed "double"
+        // at boundaries — the same treatment the synthesized
+        // __iroh_jsdiv call gets below — so console.log / String()
+        // / concatenation format the value through __iroh_jsnum.
+        // Integral results still print bare, because __iroh_jsnum
+        // formats an integral double without a fraction. (The
+        // IrohScript/BASIC emitter carves int % int back to Int in
+        // its own view — see cppTypeOfExpr there: % is an integer
+        // operator in those targets.)
+        if (lt === "double" || rt === "double") return "double";
+        if (lt === "int" && rt === "int") return "double";
+        return null;
+      }
       if (lt === "double" || rt === "double") return "double";
       if (lt === "int" && rt === "int") return "int";
       return null;
@@ -517,6 +533,16 @@ function makeJSEmitter(target, report, env, hints) {
         if (!isPy) needs.cmath = true;
         return isPy ? "float('-inf')" : "-INFINITY";
       }
+      if (!isPy && Number.isInteger(node.value) && Math.abs(node.value) >= 9223372036854775808) {
+        // C++ leg only: an integer-valued double at or past 2^63
+        // stringifies to a bare digit string ("100000000000000000000")
+        // that overflows every C++ integer type and wraps silently.
+        // Emit the exponential double form instead — it parses to
+        // exactly the same IEEE-754 value. (Python ints are
+        // arbitrary precision, so the digit string is exact there
+        // and stays.)
+        return node.value.toExponential();
+      }
       return String(node.value);
     }
     if (typeof node.value === "string") return JSON.stringify(node.value);
@@ -539,6 +565,42 @@ function makeJSEmitter(target, report, env, hints) {
     return null;
   }
 
+  // An int-typed expression that CONTAINS a call to a user
+  // function: the function's trace-evidence return type records
+  // the FIRST call's return value, but a later call can return a
+  // float — a NaN or Infinity out of __iroh_jsmod / __iroh_jsdiv,
+  // whose integral results are Python ints and whose non-finite
+  // results are Python floats — and that float can flow out
+  // through the surrounding arithmetic into the boundary value.
+  // Python has no declared types, so at a string boundary the
+  // evidence type is only a formatting hint, and the bare hint
+  // prints a float NaN as "nan" where JS prints "NaN".
+  // __iroh_jsnum formats by value — ints print bare, non-finite
+  // floats get their JS spellings — so such expressions are
+  // routed through it at string boundaries.
+  function containsUserCall(node) {
+    if (!node || typeof node !== "object") return false;
+    if (Array.isArray(node)) {
+      for (let ii = 0; ii < node.length; ++ii) {
+        if (containsUserCall(node[ii])) return true;
+      }
+      return false;
+    }
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        ctx.funcs[node.callee.name]) {
+      return true;
+    }
+    let keys = Object.keys(node);
+    for (let ii = 0; ii < keys.length; ++ii) {
+      let v = node[keys[ii]];
+      if (v && typeof v === "object" && containsUserCall(v)) return true;
+    }
+    return false;
+  }
+  function intTypedWithUserCall(node) {
+    return inferType(node, ctx) === "int" && containsUserCall(node);
+  }
+
   // Python helper: render an expression as a string for concatenation.
   // Python "+" refuses str + number at runtime, so non-strings must be
   // converted — str() for ints, the JS "true"/"false" ternary for
@@ -549,7 +611,13 @@ function makeJSEmitter(target, report, env, hints) {
     if (node.type === "LogicalExpression") t = pyLogicalType(node);
     let s = expr(node, 16);
     if (t === "std::string") return s;
-    if (t === "int") return "str(" + s + ")";
+    if (t === "int") {
+      if (intTypedWithUserCall(node)) {
+        needs.jsnum = true;
+        return "__iroh_jsnum(" + s + ")";
+      }
+      return "str(" + s + ")";
+    }
     if (t === "bool") return '("true" if ' + s + ' else "false")';
     if (t === "double") {
       needs.jsnum = true;
@@ -635,6 +703,11 @@ function makeJSEmitter(target, report, env, hints) {
           if (e.type === "LogicalExpression") t = pyLogicalType(e);
           if (t === "std::string") {
             parts.push(expr(e, 16));
+          } else if (t === "int" && intTypedWithUserCall(e)) {
+            // Value-aware formatting, as at the print boundary:
+            // a call inside may return a non-finite float.
+            needs.jsnum = true;
+            parts.push("__iroh_jsnum(" + expr(e, 16) + ")");
           } else if (t === "int") {
             parts.push("str(" + expr(e, 16) + ")");
           } else if (t === "bool") {
@@ -737,6 +810,12 @@ function makeJSEmitter(target, report, env, hints) {
             // where JS prints "10000000000000000".
             needs.jsnum = true;
             args.push("__iroh_jsnum(" + expr(a, 16) + ")");
+          } else if (intTypedWithUserCall(a)) {
+            // Evidence-typed int, but a call inside may return a
+            // non-finite float (see intTypedWithUserCall): format
+            // by value so it prints "NaN", not "nan".
+            needs.jsnum = true;
+            args.push("__iroh_jsnum(" + expr(a, 16) + ")");
           } else {
             args.push(expr(a, 16));
           }
@@ -814,6 +893,12 @@ function makeJSEmitter(target, report, env, hints) {
           if (at === "bool") {
             // str(True) is "True"; JS String(true) is "true".
             return '("true" if ' + expr(node.arguments[0], 16) + ' else "false")';
+          }
+          if (at === "int" && intTypedWithUserCall(node.arguments[0])) {
+            // Same value-aware formatting as the print boundary:
+            // a later call may return a non-finite float.
+            needs.jsnum = true;
+            return "__iroh_jsnum(" + expr(node.arguments[0], 16) + ")";
           }
           if (at && at.indexOf("std::vector<") === 0) {
             return unsupportedExpr(
@@ -894,6 +979,16 @@ function makeJSEmitter(target, report, env, hints) {
     return unsupportedExpr("call of computed or unusual callee", "CallExpression");
   }
 
+  // A divisor that is a nonzero numeric literal (optionally
+  // signed) can never be zero at runtime.
+  function provablyNonzero(node) {
+    if (node.type === "Literal") return typeof node.value === "number" && node.value !== 0;
+    if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
+      return provablyNonzero(node.argument);
+    }
+    return false;
+  }
+
   function binaryExpr(node, parentPrec) {
     let op = node.operator;
     if (op === "instanceof" || op === "in") {
@@ -925,6 +1020,24 @@ function makeJSEmitter(target, report, env, hints) {
         needs.cmath = true;
         return "std::fmod(" + expr(node.left, 16) + ", " + expr(node.right, 16) + ")";
       }
+      if (lt === "int" && rt === "int" && !provablyNonzero(node.right)) {
+        // Integer % by zero is a SIGFPE in C++: the emitted program
+        // crashed where JS produces NaN (and report.ok stayed
+        // true). Route through std::fmod — NaN for a zero divisor,
+        // and the exact truncated remainder otherwise (fmod is
+        // exact for every integer a double can hold, which is
+        // every integer JS can hold exactly). A provably nonzero
+        // literal divisor keeps the native operator: it cannot
+        // crash, stays exact across the whole int64 range, and
+        // keeps % usable inside bitwise/shift operands, whose
+        // operands this leg cannot type as double (the "/"
+        // widening has the same boundary — (6 / 2) & 1 does not
+        // compile either). A non-literal divisor inside a bitwise
+        // operand now meets that same boundary instead of crashing
+        // at runtime when the divisor is zero.
+        needs.cmath = true;
+        return "std::fmod(" + expr(node.left, 16) + ", " + expr(node.right, 16) + ")";
+      }
     }
     if (op === "/" && isPy) {
       // A10: JS "/" to Python. Python's "/" ALWAYS yields a float, so
@@ -936,11 +1049,29 @@ function makeJSEmitter(target, report, env, hints) {
       // bare, and stays int-exact in later arithmetic — while anything
       // else comes back float. The emitted call is typed "double" by
       // inferType, so string boundaries format through __iroh_jsnum
-      // exactly like a traced double. Division by zero still raises
-      // Python's ZeroDivisionError, surfaced by the verify block — the
-      // same accepted gap as "%" (documented by design).
+      // exactly like a traced double. Division by zero is handled
+      // inside the helper: JS gives +-Infinity or NaN, and the
+      // helper manufactures those from an overflow instead of
+      // raising Python's ZeroDivisionError (the "%" gap was closed
+      // the same way in the __iroh_jsmod body).
       needs.jsdiv = true;
       return "__iroh_jsdiv(" + expr(node.left, 16) + ", " + expr(node.right, 16) + ")";
+    }
+    if (op === "/") {
+      // C++ leg: JS "/" is floating division, but C++ "/" on two
+      // ints truncates — 1 / 3 silently became 0 in the emitted
+      // program while the report said ok. When either operand is a
+      // double the native operator already promotes; otherwise
+      // widen the left operand (the right promotes to match), so
+      // the quotient is computed in double — which is also the
+      // type inferType reports for "/". The right operand keeps
+      // the generic path's paren discipline below.
+      let lt = inferType(node.left, ctx);
+      let rt = inferType(node.right, ctx);
+      if (lt !== "double" && rt !== "double") {
+        let divPrec = precedence(node);
+        return "double(" + expr(node.left, 16) + ") / " + paren(expr(node.right, divPrec), node.right, divPrec);
+      }
     }
     let outOp = op;
     if (op === "===") outOp = "==";
@@ -1066,6 +1197,39 @@ function makeJSEmitter(target, report, env, hints) {
         if (op === "<<=" || op === ">>=" || op === "&=" || op === "|=" || op === "^=") {
           // Exists in both languages.
         }
+        if (op === "%=" && !isPy && node.left.type === "Identifier") {
+          // x %= d in C++ is broken two ways, by the target's type.
+          // A double-typed target: native %= does not compile at
+          // all (no operator%= for doubles), for any divisor — the
+          // std::fmod rewrite is the only form, and it is exact,
+          // NaN on a zero divisor included. An int-typed target
+          // with a possibly-zero divisor: native %= is the same
+          // SIGFPE as binary % (see binaryExpr), and the fmod
+          // rewrite cannot save it — JS's result is NaN, an int
+          // cannot hold NaN, and the rewrite would store an
+          // implementation-defined integer (observed: INT_MIN)
+          // where JS has NaN, a silent wrong answer worse than
+          // the crash. So that case refuses, the same doctrine as
+          // cppSignature's conflicts. (A variables type hint does
+          // NOT select the rewrite: the declaration walk re-derives
+          // ctx.vars from the initializer, overwriting the hint.)
+          // Identifier targets only: a member target would be
+          // evaluated twice by the rewrite, so those keep the
+          // native form.
+          let lt = inferType(node.left, ctx);
+          let rt = inferType(node.right, ctx);
+          if (lt === "double" && (rt === "int" || rt === "double")) {
+            needs.cmath = true;
+            let target = expr(node.left, 1);
+            return target + " = std::fmod(" + target + ", " + expr(node.right, 16) + ")";
+          }
+          if (lt === "int" && rt === "int" && !provablyNonzero(node.right)) {
+            return unsupportedExpr(
+              "'%=' on '" + node.left.name + "' with a divisor that may be zero: JS yields NaN, which the variable's int type cannot hold (use a provably nonzero divisor, or keep the value in a double-typed variable)",
+              "AssignmentExpression"
+            );
+          }
+        }
         let left = expr(node.left, 1);
         let right = expr(node.right, 1);
         return left + " " + op + " " + right;
@@ -1129,6 +1293,26 @@ function makeJSEmitter(target, report, env, hints) {
     let sig = { params: [], ret: null };
     let traceFn = ctx.funcs[fnName];
     let paramsFromTrace = false;
+    // A params conflict in the trace evidence refuses outright,
+    // before the loop below resolves any parameter's type: the
+    // check used to sit inside the loop, gated on
+    // traceFn.paramsFrom === "trace" — but the hints seeding
+    // overwrites paramsFrom with "hint" whenever a params hint is
+    // present, so a hint silently masked a recorded conflict and
+    // the function translated with the hint's type (ok: true).
+    // Hoisted like the returns-conflict check below: a hint fills
+    // gaps but never overrides trace evidence.
+    if (traceFn && traceFn.paramsConflict && traceFn.paramsConflict.length > 0) {
+      let c = traceFn.paramsConflict[0];
+      let cp = fnNode.params[c.index];
+      let cpname = cp ? (cp.type === "Identifier" ? cp.name : (cp.left && cp.left.name) || "?") : "?";
+      markUnsupported(
+        report,
+        "FunctionDeclaration",
+        "C++ parameter '" + cpname + "' of '" + fnName + "' was called with conflicting types (" + c.first + " in the first call, " + c.other + " in call " + (c.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
+      );
+      return null;
+    }
     for (let ii = 0; ii < fnNode.params.length; ++ii) {
       let p = fnNode.params[ii];
       let pname = p.type === "Identifier" ? p.name : (p.left && p.left.name) || "?";
@@ -1150,22 +1334,11 @@ function makeJSEmitter(target, report, env, hints) {
         );
         return null;
       }
-      // A conflict recorded across calls (trace types only — a hint
-      // fills gaps but never overrides trace evidence, so it cannot
-      // rescue a conflict). One C++ signature cannot cover two types.
-      if (traceFn && traceFn.paramsFrom === "trace" && traceFn.paramsConflict) {
-        for (let ci = 0; ci < traceFn.paramsConflict.length; ++ci) {
-          let c = traceFn.paramsConflict[ci];
-          if (c.index === ii) {
-            markUnsupported(
-              report,
-              "FunctionDeclaration",
-              "C++ parameter '" + pname + "' of '" + fnName + "' was called with conflicting types (" + c.first + " in the first call, " + c.other + " in call " + (c.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
-            );
-            return null;
-          }
-        }
-      }
+      // A conflict recorded across calls was already refused
+      // above, before this loop ran (the hoisted check): a hint
+      // fills gaps but never overrides trace evidence, so it
+      // cannot rescue a conflict. One C++ signature cannot cover
+      // two types.
       sig.params.push(t + " " + pname + def);
     }
     if (paramsFromTrace) {
@@ -1178,6 +1351,22 @@ function makeJSEmitter(target, report, env, hints) {
     }
     let ret = null;
     let retFromTrace = false;
+    // A return-type conflict in the trace evidence refuses
+    // outright, before the hint or the static walk is consulted:
+    // a hint fills gaps but never overrides trace evidence, and a
+    // statically uniform return statement (`return r;`, where the
+    // variable's type varies by call) does not erase what the
+    // calls actually returned. (This check used to sit inside the
+    // static walk's fallback branch, so both a returns hint and a
+    // uniform-looking return statement bypassed it.)
+    if (traceFn && traceFn.returnsConflict) {
+      markUnsupported(
+        report,
+        "FunctionDeclaration",
+        "C++ return type of '" + fnName + "' differs across calls (" + traceFn.returnsConflict.first + " in the first call, " + traceFn.returnsConflict.other + " in call " + (traceFn.returnsConflict.call + 1) + ") — one C++ signature cannot cover both; split the function into one per return type (a type hint cannot override trace evidence)"
+      );
+      return null;
+    }
     if (hints && hints.functions && hints.functions[fnName] && hints.functions[fnName].returns) {
       ret = hints.functions[fnName].returns;
     }
@@ -1208,15 +1397,8 @@ function makeJSEmitter(target, report, env, hints) {
         }
         if (allSame) ret = first;
         else if (traceFn && traceFn.returns) {
-          // Conflicting return types across calls refuse, like params.
-          if (traceFn.returnsConflict) {
-            markUnsupported(
-              report,
-              "FunctionDeclaration",
-              "C++ return type of '" + fnName + "' differs across calls (" + traceFn.returnsConflict.first + " in the first call, " + traceFn.returnsConflict.other + " in call " + (traceFn.returnsConflict.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
-            );
-            return null;
-          }
+          // A returnsConflict in the trace evidence was already
+          // refused above, before this walk ran.
           ret = traceFn.returns;
           if (traceFn.returnsFrom === "trace") retFromTrace = true;
         }
@@ -1740,11 +1922,35 @@ function makeJSEmitter(target, report, env, hints) {
       if (needs.random) header.push("import random");
       if (needs.sysexit) header.push("import sys");
       if (needs.jsmod) {
-        // JS % is the truncated remainder; Python % is floored.
-        // int(a / b) truncates toward zero, so this keeps ints int
-        // and floats float, matching JS output exactly.
+        // JS % is the truncated remainder (it takes the dividend's
+        // sign); Python % is floored (the divisor's sign). The old
+        // body computed the truncated form as a - int(a / b) * b,
+        // but a / b is a FLOAT division: past 2**53 the quotient
+        // loses the low bits and the "remainder" is garbage
+        // (__iroh_jsmod(10**20, 3) returned 4096; JS gives 1), and
+        // a zero divisor raised ZeroDivisionError where JS gives
+        // NaN. The body below takes Python's own % — exact for
+        // ints of any size, fmod-based for floats — and corrects
+        // the sign: a nonzero floored remainder whose sign differs
+        // from the dividend's sits exactly one divisor away from
+        // the truncated value. A zero divisor returns NaN,
+        // manufactured as inf - inf from a float overflow so that,
+        // like __iroh_jsdiv's body, every token here back-translates
+        // to JavaScript (where the same expression is also NaN) —
+        // no isinstance, no float(). An infinite divisor is the
+        // one case the correction must not touch: Python's floored
+        // form already yields +-inf there (JS returns the dividend
+        // itself), and r == r * 2 with r != 0 is true only for an
+        // infinite r, so that branch hands the dividend back.
         header.push("def __iroh_jsmod(a, b):");
-        header.push("    return a - int(a / b) * b");
+        header.push("    if b == 0:");
+        header.push("        return 1e308 * 10 - 1e308 * 10");
+        header.push("    r = a % b");
+        header.push("    if r != 0 and (r < 0) != (a < 0):");
+        header.push("        if r == r * 2:");
+        header.push("            return a");
+        header.push("        return r - b");
+        header.push("    return r");
         header.push("");
       }
       if (needs.jsdiv) {
@@ -1761,7 +1967,23 @@ function makeJSEmitter(target, report, env, hints) {
         // comparison, int(), ==) also back-translates to JavaScript:
         // the JS->Python->JS round-trip property lowers this def to a
         // working JS function (isinstance/float would not).
+        // A zero divisor no longer raises: JS gives +-Infinity (the
+        // dividend's sign) or NaN (a zero or NaN dividend), and the
+        // guard manufactures those from an overflow exactly the way
+        // __iroh_jsmod's body does (1e308 * 10 is inf; inf - inf is
+        // NaN), so every new token back-translates too. One residual:
+        // a float -0.0 divisor arriving via a variable keeps the
+        // dividend's un-flipped sign (JS: 1 / -0 is -Infinity) —
+        // Python offers no back-translatable way to observe the sign
+        // of a zero, and an int-literal -0 loses its sign at emission
+        // in both legs before any helper runs.
         header.push("def __iroh_jsdiv(a, b):");
+        header.push("    if b == 0:");
+        header.push("        if a == 0 or a != a:");
+        header.push("            return 1e308 * 10 - 1e308 * 10");
+        header.push("        if a < 0:");
+        header.push("            return 0 - 1e308 * 10");
+        header.push("        return 1e308 * 10");
         header.push("    q = a / b");
         header.push("    if q != q:");
         header.push("        return q");
@@ -2269,7 +2491,12 @@ function makePyJSEmitter(report) {
           // Python % is floored; JS % is truncated (it takes the
           // dividend's sign). The floored form below matches Python
           // for every sign combination, including negative divisors.
-          return "((" + l + " % " + r + ") + " + r + ") % " + r;
+          // The outer parentheses are load-bearing: every other
+          // BinOp case wraps its result, and without them a Mod in
+          // a tight slot regrouped — 2 ** (10 % 3) emitted
+          // (2 ** ((10 % 3) + 3) % 3), which JS parses as
+          // ((2 ** ...) % 3), evaluating to 1 where Python gives 2.
+          return "(((" + l + " % " + r + ") + " + r + ") % " + r + ")";
         }
         if (op === "Pow") return "(" + l + " ** " + r + ")";
         if (op === "FloorDiv") return "Math.floor(" + l + " / " + r + ")";
@@ -4945,10 +5172,29 @@ function makeIrohJSEmitter(target, report, env, hints) {
   function basicQuote(s) {
     return '"' + String(s).replace(/"/g, '""') + '"';
   }
-  function irohTypeOf(node) {
+  // This emitter's view of inferType, with one local carve-out:
+  // a "%" of two ints is typed Int here, not Float. inferType types
+  // it "double" for the JS emitters' boundaries (JS % can yield NaN
+  // from integer operands, and only the double formatting path
+  // spells NaN the JS way), but in IrohScript/BASIC % is an integer
+  // operator — floored, per the assumption the "%" case in expr()
+  // records — and a Float annotation on a % result makes the
+  // IrohScript interpreter produce nothing. The value JS computes
+  // for int % int is an integer (or NaN, which neither target here
+  // can represent anyway).
+  function cppTypeOfExpr(node) {
     let t = null;
     try { t = inferType(node, ctx); } catch (e) { t = null; }
-    return irohTypeOfCpp(t);
+    if (t === "double" && node && node.type === "BinaryExpression" && node.operator === "%") {
+      let lt = null;
+      let rt = null;
+      try { lt = inferType(node.left, ctx); rt = inferType(node.right, ctx); } catch (e) { /* keep t */ }
+      if (lt === "int" && rt === "int") t = "int";
+    }
+    return t;
+  }
+  function irohTypeOf(node) {
+    return irohTypeOfCpp(cppTypeOfExpr(node));
   }
   function paramType(fnName, idx, node) {
     if (hints && hints.functions && hints.functions[fnName] && hints.functions[fnName].params) {
@@ -5199,8 +5445,7 @@ function makeIrohJSEmitter(target, report, env, hints) {
         }
         declared[d.id.name] = true;
         if (d.init) {
-          let t = null;
-          try { t = inferType(d.init, ctx); } catch (e) { t = null; }
+          let t = cppTypeOfExpr(d.init);
           if (t) ctx.vars[d.id.name] = t;
         }
         // Amendment A6: this name was (re-)declared scalar, so any

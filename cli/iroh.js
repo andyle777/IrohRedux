@@ -1062,6 +1062,7 @@ async function main() {
     try {
       let directOptions = {
         source: code,
+        filename: file || undefined,
         onEvent: (line) => {
           collected.push(line);
           printEventLine(line, language);

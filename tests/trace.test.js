@@ -185,6 +185,205 @@ test("traceAsync() keeps the traced program's prints off the caller's stdout", a
   assert.equal(process.stdout.write, origOut, "stdout.write is restored after the run settles");
 });
 
+// Live Test #1 defect D1: fs.writeSync(1, …) / fs.write(1, …)
+// write to the raw descriptor, bypassing BOTH library redirect
+// layers (the console swap and the process.stdout.write swap), so
+// code running in-process during a traced run could still reach
+// the library caller's stdout. The CLI's guard rewrites fd 1 to
+// fd 2 in fs.writeSync / fs.write; the library guard
+// (swapProgramOutputToStderr in src/utils.js) now does the same.
+// The JS-level stream capture used by the tests above cannot see
+// a raw-fd write, so this test spawns a child (the cli.test.js
+// idiom): the child fires the fs writes from its onEvent hook —
+// which runs inside the guarded window — for both trace() and
+// traceAsync(), and reports on stderr whether fs was restored.
+// Fails on the old dist (the MARK lines land on the child's
+// stdout) and passes on the fixed one (all marks on stderr,
+// fs.writeSync / fs.write restored afterwards).
+
+test("trace()/traceAsync() keep fd-1 fs writes off the caller's stdout", () => {
+  const { spawnSync } = require("node:child_process");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  let distPath = path.join(__dirname, "..", "dist", "iroh-node.js");
+  let child = [
+    `"use strict";`,
+    `const fs = require("node:fs");`,
+    `const Iroh = require(${JSON.stringify(distPath)});`,
+    `const origWriteSync = fs.writeSync;`,
+    `const origWrite = fs.write;`,
+    `let syncWrote = false;`,
+    `let out = Iroh.trace("let x = 1; x;", { onEvent: () => {`,
+    `  if (syncWrote) return;`,
+    `  syncWrote = true;`,
+    `  fs.writeSync(1, "MARK_SYNC_WRITESYNC\\n");`,
+    `  fs.write(1, "MARK_SYNC_WRITE\\n", () => {});`,
+    `} });`,
+    `let asyncWrote = false;`,
+    `Iroh.traceAsync("let y = 2; y;", { onEvent: () => {`,
+    `  if (asyncWrote) return;`,
+    `  asyncWrote = true;`,
+    `  fs.writeSync(1, "MARK_ASYNC_WRITESYNC\\n");`,
+    `  fs.write(1, "MARK_ASYNC_WRITE\\n", () => {});`,
+    `} }).then((out2) => {`,
+    `  setTimeout(() => {`,
+    `    process.stderr.write("restored=" + (fs.writeSync === origWriteSync && fs.write === origWrite) + " results=" + out.result + "," + out2.result + "\\n");`,
+    `  }, 300);`,
+    `});`,
+    ``,
+  ].join("\n");
+  let tmp = path.join(os.tmpdir(), "iroh-trace-fd1-" + Date.now() + ".js");
+  fs.writeFileSync(tmp, child);
+  try {
+    let proc = spawnSync(process.execPath, [tmp], { encoding: "utf8" });
+    assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+    assert.ok(!proc.stdout.includes("MARK_"), "no fd-1 fs write may reach the caller's stdout, got: " + proc.stdout.slice(0, 200));
+    let marks = ["MARK_SYNC_WRITESYNC", "MARK_SYNC_WRITE", "MARK_ASYNC_WRITESYNC", "MARK_ASYNC_WRITE"];
+    for (let ii = 0; ii < marks.length; ++ii) {
+      assert.ok(proc.stderr.includes(marks[ii]), marks[ii] + " goes to stderr");
+    }
+    assert.ok(proc.stderr.includes("restored=true"), "fs.writeSync / fs.write are restored after the runs");
+    assert.ok(proc.stderr.includes("results=1,2"), "both traces return their results");
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});
+
+// The module entry points ran with NO stdout guard at all:
+// traceModule executed the program unguarded, and analyzeModule /
+// scanModule inherit whatever traceModule does by routing through
+// it. A traced module is a real .mjs file with full Node access,
+// so its console.log, its process.stdout.write and even
+// fs.writeSync(1, …) through its own node:fs import (default or
+// named) all landed on the library caller's stdout raw (Live Test
+// #1 follow-up — the script entry points got the guard in round
+// 3.1, the modules never did). Same spawnSync child idiom as the
+// fd-1 test above: JS-level stream capture cannot see raw-fd
+// writes. Fails on the old dist (every MARK lands on the child's
+// stdout) and passes on the fixed one (all marks on stderr,
+// console/fs restored afterwards).
+
+test("traceModule()/analyzeModule()/scanModule() keep module prints off the caller's stdout", () => {
+  const { spawnSync } = require("node:child_process");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  let distPath = path.join(__dirname, "..", "dist", "iroh-node.js");
+  let child = [
+    `"use strict";`,
+    `const fs = require("node:fs");`,
+    `const Iroh = require(${JSON.stringify(distPath)});`,
+    `const origWriteSync = fs.writeSync;`,
+    `const origWrite = fs.write;`,
+    `const origLog = console.log;`,
+    `function modCode(tag) {`,
+    `  return [`,
+    `    'import fs from "node:fs";',`,
+    `    'import { writeSync as namedWriteSync } from "node:fs";',`,
+    `    'console.log("MARK_' + tag + '_CONSOLE");',`,
+    `    'process.stdout.write("MARK_' + tag + '_WRITE");',`,
+    `    'fs.writeSync(1, "MARK_' + tag + '_FD1");',`,
+    `    'namedWriteSync(1, "MARK_' + tag + '_NAMED");',`,
+    `    "export const x = 1;",`,
+    `  ].join("\\n");`,
+    `}`,
+    `Iroh.traceModule(modCode("TM"))`,
+    `  .then(() => Iroh.analyzeModule(modCode("AM")))`,
+    `  .then(() => Iroh.scanModule(modCode("SM")))`,
+    `  .then(() => {`,
+    `    setTimeout(() => {`,
+    `      process.stderr.write("restored=" + (fs.writeSync === origWriteSync && fs.write === origWrite && console.log === origLog) + "\\n");`,
+    `    }, 300);`,
+    `  }, (e) => {`,
+    `    process.stderr.write("child error: " + (e && e.message) + "\\n");`,
+    `    process.exitCode = 1;`,
+    `  });`,
+    ``,
+  ].join("\n");
+  let tmp = path.join(os.tmpdir(), "iroh-module-guard-" + Date.now() + ".js");
+  fs.writeFileSync(tmp, child);
+  try {
+    let proc = spawnSync(process.execPath, [tmp], { encoding: "utf8" });
+    assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+    assert.ok(!proc.stdout.includes("MARK_"), "no module print may reach the caller's stdout, got: " + proc.stdout.slice(0, 200));
+    let tags = ["TM", "AM", "SM"];
+    let routes = ["CONSOLE", "WRITE", "FD1", "NAMED"];
+    for (let ti = 0; ti < tags.length; ++ti) {
+      for (let ri = 0; ri < routes.length; ++ri) {
+        let mark = "MARK_" + tags[ti] + "_" + routes[ri];
+        assert.ok(proc.stderr.includes(mark), mark + " goes to stderr");
+      }
+    }
+    assert.ok(proc.stderr.includes("restored=true"), "console.log / fs.writeSync / fs.write are restored after the runs");
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});
+
+// directModule() shared the import half with traceModule() but
+// not the guard: the director family's module entry point ran the
+// module bare, so its console.log, process.stdout.write and
+// fs.writeSync(1, …) (default or named node:fs import) all landed
+// on the library caller's stdout raw — the same hole the module
+// test above closed for traceModule/analyzeModule/scanModule,
+// one family over (flagged in that job, fixed here). The import
+// now runs inside withProgramOutputOnStderrAsync in direct.js.
+// Same spawnSync child idiom: JS-level stream capture cannot see
+// raw-fd writes. Fails on the old dist (every MARK on the child's
+// stdout) and passes on the fixed one (all marks on stderr,
+// console/fs restored afterwards, the directed record intact).
+
+test("directModule() keeps module prints off the caller's stdout", () => {
+  const { spawnSync } = require("node:child_process");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  let distPath = path.join(__dirname, "..", "dist", "iroh-node.js");
+  let child = [
+    `"use strict";`,
+    `const fs = require("node:fs");`,
+    `const Iroh = require(${JSON.stringify(distPath)});`,
+    `const origWriteSync = fs.writeSync;`,
+    `const origWrite = fs.write;`,
+    `const origLog = console.log;`,
+    `let code = [`,
+    `  'import fs from "node:fs";',`,
+    `  'import { writeSync as namedWriteSync } from "node:fs";',`,
+    `  'console.log("MARK_DM_CONSOLE");',`,
+    `  'process.stdout.write("MARK_DM_WRITE");',`,
+    `  'fs.writeSync(1, "MARK_DM_FD1");',`,
+    `  'namedWriteSync(1, "MARK_DM_NAMED");',`,
+    `  "export const x = 1;",`,
+    `].join("\\n");`,
+    `Iroh.directModule(code, null).then((out) => {`,
+    `  setTimeout(() => {`,
+    `    process.stderr.write("restored=" + (fs.writeSync === origWriteSync && fs.write === origWrite && console.log === origLog) + " result.x=" + (out.result && out.result.x) + "\\n");`,
+    `  }, 300);`,
+    `}, (e) => {`,
+    `  process.stderr.write("child error: " + (e && e.message) + "\\n");`,
+    `  process.exitCode = 1;`,
+    `});`,
+    ``,
+  ].join("\n");
+  let tmp = path.join(os.tmpdir(), "iroh-direct-guard-" + Date.now() + ".js");
+  fs.writeFileSync(tmp, child);
+  try {
+    let proc = spawnSync(process.execPath, [tmp], { encoding: "utf8" });
+    assert.equal(proc.status, 0, "stderr: " + proc.stderr.slice(0, 300));
+    assert.ok(!proc.stdout.includes("MARK_"), "no module print may reach the caller's stdout, got: " + proc.stdout.slice(0, 200));
+    let routes = ["CONSOLE", "WRITE", "FD1", "NAMED"];
+    for (let ri = 0; ri < routes.length; ++ri) {
+      let mark = "MARK_DM_" + routes[ri];
+      assert.ok(proc.stderr.includes(mark), mark + " goes to stderr");
+    }
+    assert.ok(proc.stderr.includes("restored=true"), "console.log / fs.writeSync / fs.write are restored after the run");
+    assert.ok(proc.stderr.includes("result.x=1"), "the directed record still carries the module namespace");
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});
+
 test("trace() with an empty events list collects nothing but still runs", () => {
   let { events, result } = Iroh.trace("let x = 1 + 1; x;", { events: [] });
   assert.deepEqual(events, []);
@@ -521,6 +720,47 @@ test("trace() reports destructured for-in bindings per iteration", () => {
   assert.ok(events.every((e) => e.name !== "undefined"));
 });
 
+// (3) Assignment-pattern loop heads (`for ({a} of …)`, no
+// declaration) were silent: loopHeadBindings collected only
+// VariableDeclaration heads, so the bindings changed every
+// iteration with no VAR event — while the declared form reported
+// DECLARE+INIT per iteration. The collection now accepts a bare
+// pattern head too (the language destructures the iteration value
+// before the body either way).
+
+test("trace() reports assignment-pattern for-of/for-in bindings per iteration", () => {
+  let { events, result } = Iroh.trace(
+    `let a = 0;\n` +
+    `for ({a} of [{a: 1}, {a: 2}]) {}\n` +
+    `a;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(result, 2);
+  let inits = events.filter((e) => e.event === "VAR_INIT" && e.name === "a");
+  assert.deepEqual(inits.map((e) => e.value), [0, 1, 2]);
+  let declares = events.filter((e) => e.event === "VAR_DECLARE" && e.name === "a");
+  assert.equal(declares.length, 3);
+  // Array-pattern head, two bindings.
+  let r2 = Iroh.trace(
+    `let x = 0; let y = 0;\n` +
+    `for ([x, y] of [[1, 2], [3, 4]]) {}\n` +
+    `x + y;`,
+    { events: ["VAR"] }
+  );
+  assert.equal(r2.result, 7);
+  let xi = r2.events.filter((e) => e.event === "VAR_INIT" && e.name === "x");
+  assert.deepEqual(xi.map((e) => e.value), [0, 1, 3]);
+  // For-in assignment-pattern head.
+  let r3 = Iroh.trace(
+    `let k = ""; let o = {p: 1};\n` +
+    `for ({k} in o) {}\n` +
+    `k;`,
+    { events: ["VAR"] }
+  );
+  let ki = r3.events.filter((e) => e.event === "VAR_INIT" && e.name === "k");
+  assert.equal(ki.length, 2); // the declaration + one iteration
+});
+
 // (2) Nested defaults clobbered the reported VAR_INIT value: a
 // binding keeps ONE fallback slot, and the outer AssignmentPattern
 // overwrote the inner one's, so `let {a: {b = 2} = {}} = {a: {}}`
@@ -544,6 +784,42 @@ test("trace() reports the bound value when defaults nest", () => {
     let init = events.find((e) => e.event === "VAR_INIT" && e.name === "b");
     assert.ok(init, cases[ii]);
     assert.equal(init.value, expected[ii], cases[ii]);
+  }
+});
+
+// Live Test #1 defect D2: the reported value for a destructuring
+// default was computed with a `??` wrap, but JS defaults fire only
+// on `undefined` — `??` also fires on `null`, so
+// `let {a = 1} = {a: null}` reported VAR_INIT 1 while the program
+// bound `null`. The guard now substitutes the default only when
+// the guarded value is `undefined`. A VAR_INIT whose value is
+// `null` carries no `value` field at all (eventToJSON omits
+// null-valued fields — the same shape a plain `let a = null`
+// reports), so the reported value below reads the field when
+// present and `null` when absent. Fails on the old dist (the null
+// cases report the default) and passes on the fixed one.
+
+test("trace() reports null, not the default, when a destructured value is null", () => {
+  let cases = [
+    [`let {a = 1} = {a: null};`, "a", null],
+    [`let {a = 1} = {a: undefined};`, "a", 1],
+    [`let {a = 1} = {a: 0};`, "a", 0],
+    [`let {a = 1} = {a: false};`, "a", false],
+    [`let {a = 1} = {a: ""};`, "a", ""],
+    [`let [a = 9] = [null];`, "a", null],
+    [`let {a: {b = 2} = {}} = {a: {b: null}};`, "b", null],
+    [`let {a = {b: 2}} = {a: null};`, "a", null],
+  ];
+  for (let ii = 0; ii < cases.length; ++ii) {
+    let src = cases[ii][0];
+    let name = cases[ii][1];
+    let expected = cases[ii][2];
+    let { events, result } = Iroh.trace(src + `\n${name};`, { events: ["VAR"] });
+    assert.equal(result, expected, src);
+    let init = events.find((e) => e.event === "VAR_INIT" && e.name === name);
+    assert.ok(init, src);
+    let reported = Object.prototype.hasOwnProperty.call(init, "value") ? init.value : null;
+    assert.equal(reported, expected, src);
   }
 });
 

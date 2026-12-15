@@ -438,9 +438,15 @@ comes back int, prints bare, stays int-exact downstream, and the
 emitted call is typed double so string boundaries format through
 `__iroh_jsnum`; beyond the safe range a float formats the way JS
 String(v) does, so `1e22 / 10` prints "1e+21"). Division by zero
-still raises Python's ZeroDivisionError, surfaced by the verify
-block, the same accepted gap as "%" by design; the C++ leg is
-untouched. Since Amendment A11 (2026-11-22) a FOR whose variable is
+no longer raises: the helper manufactures the JavaScript result
+(+-Infinity by the dividend's sign, NaN for a zero or NaN
+dividend) from an overflow, in back-translatable tokens only —
+the same closure the "%" helper (__iroh_jsmod) received for its
+zero divisor, so neither operator raises Python's
+ZeroDivisionError where JavaScript produces a value. (A float
+-0.0 divisor arriving via a variable keeps the dividend's
+un-flipped sign: Python has no back-translatable way to observe
+the sign of a zero.) Since Amendment A11 (2026-11-22) a FOR whose variable is
 first declared inside another loop's body (or a WHILE body) hoists
 that variable the same flat way: basic.py's single vars dict lets a
 later line read both loop variables after the loops, so `PRINT I; J`
@@ -508,10 +514,10 @@ success. The other legs record `attempted: false` with a reason
 `options.verify: false` to opt out (the block then records
 `attempted: false`, reason `verify disabled by option`). A program
 error in the emitted code surfaces as `ran: false` with the
-interpreter's stderr — for example a JavaScript `%` on a negative
-number translates to Python `%`, which raises `ZeroDivisionError`
-on `10 % 0` where JavaScript returns `NaN`: a real semantic gap
-between the languages, surfaced by the verify block, not hidden.
+interpreter's stderr — for example `let x = 1; x();` translates
+cleanly but the emitted Python raises `TypeError: 'int' object is
+not callable`, a genuine runtime failure in both languages,
+surfaced by the verify block, not hidden.
 
 ``compileIrohscript(source, options)``: The IrohScript compiler
 backend (1.0.1 rework, part 3). Compiles IrohScript source to a

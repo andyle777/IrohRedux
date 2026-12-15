@@ -166,11 +166,24 @@ export function safeValue(value, depth, seen, owner) {
 // time/timeEnd, count/countReset, group/groupEnd must share state),
 // and process.stdout.write is pointed at stderr too, since a
 // program writing to stdout directly bypasses console entirely.
-// Outside Node (the browser bundle) there is no process stdout to
-// protect, so the run goes ahead unwrapped (null restore). A nested
-// swap captures the outer swap's state as its originals, so
-// restoring the inner one hands control back to the outer, which
-// restores the true originals when it finishes.
+// fs.writeSync(1, …) / fs.write(1, …) bypass BOTH of those swaps —
+// they write to the raw descriptor, never touching
+// process.stdout.write — so, where the fs module can be reached,
+// an fd-1 first argument is rewritten to fd 2 for the run as well.
+// The CLI's guard (withProgramOutputOnStderr in cli/iroh.js) has
+// done this since the round-3.1 follow-up; the library guard
+// shipped without it, so the fd-1 bypass stayed open for library
+// callers (Live Test #1 defect D1). fs is reached through the
+// CJS bundle's `require`, the getChildProcessSync pattern in
+// irohscript-bridge.js: in the ESM and browser bundles `require`
+// is undefined, so the fs redirect is skipped there (the console
+// and stdout.write swaps still apply) — a static node:fs import
+// would break the browser build. Outside Node (the browser
+// bundle) there is no process stdout to protect, so the run goes
+// ahead unwrapped (null restore). A nested swap captures the
+// outer swap's state as its originals, so restoring the inner one
+// hands control back to the outer, which restores the true
+// originals when it finishes.
 function swapProgramOutputToStderr() {
   if (
     typeof process === "undefined" || !process.stdout ||
@@ -203,12 +216,47 @@ function swapProgramOutputToStderr() {
     }
     return process.stderr.write(chunk, encoding, callback);
   };
+  // The fd-1 redirect (see the header comment): rewrite an fd-1
+  // first argument to fd 2 in fs.writeSync / fs.write for the run;
+  // any other fd passes through untouched. Written with an
+  // arguments loop, not rest/spread — the browser bundle is
+  // transpiled by buble and src/ stays ES2015-conservative.
+  let fsModule = null;
+  if (typeof require === "function") {
+    try {
+      fsModule = require("node:fs");
+    } catch (e) {
+      fsModule = null;
+    }
+  }
+  let origFsWriteSync = null;
+  let origFsWrite = null;
+  if (
+    fsModule &&
+    typeof fsModule.writeSync === "function" &&
+    typeof fsModule.write === "function"
+  ) {
+    origFsWriteSync = fsModule.writeSync;
+    origFsWrite = fsModule.write;
+    fsModule.writeSync = function(fd) {
+      let args = [fd === 1 ? 2 : fd];
+      for (let ai = 1; ai < arguments.length; ++ai) args.push(arguments[ai]);
+      return origFsWriteSync.apply(this, args);
+    };
+    fsModule.write = function(fd) {
+      let args = [fd === 1 ? 2 : fd];
+      for (let ai = 1; ai < arguments.length; ++ai) args.push(arguments[ai]);
+      return origFsWrite.apply(this, args);
+    };
+  }
   return function restore() {
     for (let ii = 0; ii < methods.length; ++ii) {
       let m = methods[ii];
       if (originals[m]) console[m] = originals[m];
     }
     process.stdout.write = origWrite;
+    if (origFsWriteSync) fsModule.writeSync = origFsWriteSync;
+    if (origFsWrite) fsModule.write = origFsWrite;
   };
 }
 

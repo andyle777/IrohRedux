@@ -230,6 +230,42 @@ class TestTracer(unittest.TestCase):
         second = _events_of(code)
         self.assertEqual(first, second)
 
+    def test_matmult_augassign_reports_at_op(self):
+        events = _events_of(
+            "class M:\n"
+            "    def __init__(self):\n"
+            "        self.v = 2\n"
+            "    def __imatmul__(self, other):\n"
+            "        self.v *= other\n"
+            "        return self\n"
+            "\n"
+            "m = M()\n"
+            "m @= 3\n"
+        )
+        assigns = [e for e in events if e["event"] == "ASSIGN" and e["name"] == "m"]
+        self.assertEqual([a["op"] for a in assigns], ["=", "@="])
+
+    def test_mixed_chain_assign_reports_the_name_target(self):
+        events = _events_of(
+            "class O:\n"
+            "    pass\n"
+            "\n"
+            "o = O()\n"
+            "a = o.x = 5\n"
+        )
+        assigns = [e for e in events if e["event"] == "ASSIGN"]
+        by_name = {a["name"]: a for a in assigns}
+        self.assertIn("a", by_name)
+        self.assertEqual(by_name["a"]["value"], 5)
+        # The attribute target itself stays uninstrumented.
+        self.assertNotIn("o.x", by_name)
+
+    def test_same_name_assignments_on_one_line_have_distinct_hashes(self):
+        events = _events_of("x = 1; x = 2\n")
+        assigns = [e for e in events if e["event"] == "ASSIGN"]
+        self.assertEqual(len(assigns), 2)
+        self.assertNotEqual(assigns[0]["hash"], assigns[1]["hash"])
+
     def test_ctypes_structure_class_body(self):
         # Regression: the AST hooks are injected as bare names into the
         # target program; when they carried a ``__`` prefix, CPython
