@@ -1251,3 +1251,461 @@ test("a function-mediated % NaN formats by value at every Python string boundary
     assert.equal(run.stdout, jsRun.stdout, "divergence for " + JSON.stringify(tail));
   }
 });
+
+// --- Patch sweep (2026-12-16): the last flagged residuals ----------
+// (1) Python-leg compound assignment bypassed the jsmod/jsdiv
+// helpers entirely: "x %= 0" and "x /= 0" raised ZeroDivisionError
+// (JS: NaN / the infinities), "x %= 3" kept Python's floored sign
+// for a negative dividend, and "x /= 5" stored a float where the
+// binary path keeps an int. Statement-position "%=" and "/=" now
+// route through __iroh_jsmod / __iroh_jsdiv — the same forms the
+// expanded "x = x % d" emits — for identifier targets and for
+// side-effect-free member targets; a target containing a call
+// keeps the native form.
+// (2) A Python-leg function that assigns a top-level variable
+// emitted a def with no `global` declaration, so the write (and
+// any earlier read) died with UnboundLocalError. emitFunction now
+// computes the names a def writes that resolve to top-level
+// declarations — excluding params, locals, and names bound by an
+// enclosing function — and declares them `global`.
+// (3) C++ "%=" on a member target kept the native form: a double
+// array element never compiled, an int element with a possibly-
+// zero divisor SIGFPEd. A double element now goes through
+// __iroh_jsmodassign (a reference parameter, so the target is
+// evaluated once); an int element with a possibly-zero divisor
+// refuses, like the variable case; a provably nonzero literal
+// divisor keeps the native operator.
+
+test("Python: '%=' by zero yields NaN instead of raising", { skip: !HAS_PYTHON }, () => {
+  let js = "let x = 10; x %= 0; console.log(x !== x);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /x = __iroh_jsmod\(x, 0\)/);
+  assert.ok(out.code.indexOf("x %= 0") === -1, "native form must not survive:\n" + out.code);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "true\n");
+});
+
+test("Python: '/=' by zero yields the JS infinities and NaN", { skip: !HAS_PYTHON }, () => {
+  let js =
+    "let x = 10; x /= 0; console.log(x > 999999);" +
+    " let y = -10; y /= 0; console.log(y < -999999);" +
+    " let w = 0; w /= 0; console.log(w !== w);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /x = __iroh_jsdiv\(x, 0\)/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "true\ntrue\ntrue\n");
+});
+
+checkBothWays(
+  "compound '%=' keeps the truncated sign",
+  "let x = -5; x %= 3; console.log(x);",
+  "-2\n"
+);
+
+checkBothWays(
+  "compound '%=' on an int array element with a nonzero literal divisor",
+  "let a = [10, 20]; a[0] %= 3; console.log(a[0]);",
+  "1\n"
+);
+
+checkBothWays(
+  "compound '%=' on an array element keeps the truncated sign",
+  "let a = [-5, 20]; a[0] %= 3; console.log(a[0]);",
+  "-2\n"
+);
+
+test("Python: compound '/=' stores JS-shaped quotients", { skip: !HAS_PYTHON }, () => {
+  let js = "let x = 10; x /= 5; console.log(x); x /= 4; console.log(x);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "2\n0.5\n");
+});
+
+test("Python: '%=' by zero on an array element yields NaN instead of raising", { skip: !HAS_PYTHON }, () => {
+  let js = "let a = [10, 20]; a[0] %= 0; console.log(a[0] !== a[0]);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /a\[0\] = __iroh_jsmod\(a\[0\], 0\)/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "true\n");
+});
+
+test("Python: a compound target containing a call keeps the native form", { skip: !HAS_PYTHON }, () => {
+  let js = "function idx() { return 0; } let a = [10.5, 1.5]; a[idx()] %= 3; console.log(a[0]);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /a\[idx\(\)\] %= 3/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "1.5\n");
+});
+
+test("Python: a function writing a top-level variable declares it global", { skip: !HAS_PYTHON }, () => {
+  let js = "let a = 3; function f() { a = a + 1; return a; } console.log(f()); console.log(f());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /def f\(\):\n    global a\n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "4\n5\n");
+});
+
+test("Python: a compound write to a top-level variable declares it global", { skip: !HAS_PYTHON }, () => {
+  let js = "let a = 3; function f() { a += 10; return a; } console.log(f()); console.log(a);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /global a/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "13\n13\n");
+});
+
+test("Python: locals and params shadow the global of the same name", { skip: !HAS_PYTHON }, () => {
+  let local = Iroh.translate(
+    "let a = 1; function f() { let a = 10; a = a + 1; return a; } console.log(f()); console.log(a);",
+    { to: "python" }
+  );
+  assert.equal(local.report.ok, true, JSON.stringify(local.report.unsupported));
+  assert.ok(local.code.indexOf("global a") === -1, "a local must not be declared global:\n" + local.code);
+  let runLocal = runPython(local.code);
+  assert.equal(runLocal.status, 0, "python failed: " + runLocal.stderr + "\ncode:\n" + local.code);
+  assert.equal(runLocal.stdout, "11\n1\n");
+  let param = Iroh.translate(
+    "let a = 1; function f(a) { a = a + 1; return a; } console.log(f(10)); console.log(a);",
+    { to: "python" }
+  );
+  assert.equal(param.report.ok, true, JSON.stringify(param.report.unsupported));
+  assert.ok(param.code.indexOf("global a") === -1, "a param must not be declared global:\n" + param.code);
+  let runParam = runPython(param.code);
+  assert.equal(runParam.status, 0, "python failed: " + runParam.stderr + "\ncode:\n" + param.code);
+  assert.equal(runParam.stdout, "11\n1\n");
+});
+
+test("Python: several globals written by one function share one declaration", { skip: !HAS_PYTHON }, () => {
+  let js = "let a = 1; let b = 2; function f() { a = a + 1; b = b + 10; return a + b; } console.log(f());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /global a, b/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "14\n");
+});
+
+test("Python: a read-only function gets no global declaration", { skip: !HAS_PYTHON }, () => {
+  let out = Iroh.translate("let a = 7; function f() { return a * 2; } console.log(f());", { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.ok(out.code.indexOf("global ") === -1, "no write, no declaration:\n" + out.code);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "14\n");
+});
+
+test("Python: a nested function writing a top-level variable declares it global", { skip: !HAS_PYTHON }, () => {
+  let js = "let a = 1; function outer() { function inner() { a = a + 1; return a; } return inner(); } console.log(outer());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /def inner\(\):\n        global a\n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "2\n");
+});
+
+checkBothWays(
+  "compound '%=' on a double array element",
+  "let a = [10.5, 1.5]; a[0] %= 3; console.log(a[0]);",
+  "1.5\n"
+);
+
+test("C++ '%=' on a double array element goes through __iroh_jsmodassign, target evaluated once", { skip: !HAS_GPP }, () => {
+  let js = "function idx() { return 0; } let a = [10.5, 1.5]; a[idx()] %= 3; console.log(a[0]);";
+  let out = Iroh.translate(js, { to: "cpp" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /double __iroh_jsmodassign\(double& t, double b\)/);
+  assert.match(out.code, /__iroh_jsmodassign\(a\[idx\(\)\], 3\)/);
+  let assignLine = out.code.split("\n").find((l) => l.indexOf("__iroh_jsmodassign(a[") !== -1);
+  assert.equal(assignLine.split("a[idx()]").length - 1, 1, "target must be evaluated once:\n" + assignLine);
+  let run = runCpp(out.code);
+  assert.equal(run.compiled, true, "g++ failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "1.5\n");
+  let zero = Iroh.translate("let a = [10.5, 1.5]; let b = 0; a[0] %= b; console.log(a[0]);", { to: "cpp" });
+  assert.equal(zero.report.ok, true, JSON.stringify(zero.report.unsupported));
+  let runZero = runCpp(zero.code);
+  assert.equal(runZero.compiled, true, "g++ failed: " + runZero.stderr + "\ncode:\n" + zero.code);
+  assert.equal(runZero.status, 0, "program failed: " + runZero.stderr);
+  // The stored value is NaN (fmod by zero). Follow-up 6 recorded
+  // its spelling as std::cout's "-nan" — inferType did not type
+  // member reads, so the print boundary could not route the
+  // element through __iroh_jsnum. Follow-up 7's jsTypeOf types
+  // the element read, so the spelling is now exactly JS's.
+  assert.equal(runZero.stdout, "NaN\n");
+});
+
+test("C++ '%=' on an int array element with a possibly-zero divisor refuses", () => {
+  let literal = Iroh.translate("let a = [10, 20]; a[0] %= 0; console.log(a[0]);", { to: "cpp" });
+  assert.equal(literal.report.ok, false);
+  assert.match(literal.report.unsupported[0].message, /element's int type cannot hold/);
+  let variable = Iroh.translate("let a = [10, 20]; let b = 0; a[0] %= b; console.log(a[0]);", { to: "cpp" });
+  assert.equal(variable.report.ok, false);
+  assert.match(variable.report.unsupported[0].message, /element's int type cannot hold/);
+});
+
+// --- Follow-up 7 (2026-12-16): the sweep's three adjacent flags ---
+// (1) C++ compound "/=" on an int target kept the native form:
+// it truncated the fractional quotient (10 /= 4 stored 2, JS
+// stores 2.5) and SIGFPEd on a zero divisor. The "/=" twin of
+// the "%=" doctrine: an int target refuses (a provably nonzero
+// divisor does not rescue it — two ints' quotient is fractional
+// in general), except a divisor of literally 1 or -1, whose
+// quotient an int holds exactly. A double target needs no
+// branch: native /= on doubles IS the JS semantics.
+// (2) A Python-leg nested function writing an ENCLOSING
+// function's local still died with UnboundLocalError — the
+// closure sibling of Follow-up 6's global-write fix. Such a
+// write now declares `nonlocal`; the scope stack records each
+// def's true locals (bound minus its own global/nonlocal
+// names), so a name the enclosing def itself declares `global`
+// is not mistaken for an enclosing binding.
+// (3) The variable/member-mediated NaN and Infinity SPELLING
+// family: a non-finite value stored into an int-evidenced
+// variable or element printed "nan"/"inf" (Python) or "-nan"
+// (C++ member reads). Two contained changes: jsTypeOf, this
+// emitter's view of inferType, types computed element reads
+// from the array's std::vector<T> (and applies inferType's own
+// "%"/"/" rule to emitter-view operand types); and a Python
+// may-double analysis routes names and elements that may hold
+// a double through __iroh_jsnum at the string boundaries.
+
+test("C++ '/=' on an int variable refuses (fractional quotient, zero divisor)", () => {
+  let frac = Iroh.translate("let x = 10; x /= 4; console.log(x);", { to: "cpp" });
+  assert.equal(frac.report.ok, false);
+  assert.match(frac.report.unsupported[0].message, /variable's int type cannot hold/);
+  let literalZero = Iroh.translate("let x = 10; x /= 0; console.log(x);", { to: "cpp" });
+  assert.equal(literalZero.report.ok, false);
+  assert.match(literalZero.report.unsupported[0].message, /variable's int type cannot hold/);
+  let varZero = Iroh.translate("let x = 10; let d = 0; x /= d; console.log(x);", { to: "cpp" });
+  assert.equal(varZero.report.ok, false);
+  assert.match(varZero.report.unsupported[0].message, /variable's int type cannot hold/);
+  let doubleDivisor = Iroh.translate("let x = 10; x /= 2.5; console.log(x);", { to: "cpp" });
+  assert.equal(doubleDivisor.report.ok, false);
+  assert.match(doubleDivisor.report.unsupported[0].message, /variable's int type cannot hold/);
+});
+
+test("C++ '/=' on an int array element refuses", () => {
+  let frac = Iroh.translate("let a = [10, 20]; a[0] /= 4; console.log(a[0]);", { to: "cpp" });
+  assert.equal(frac.report.ok, false);
+  assert.match(frac.report.unsupported[0].message, /element's int type cannot hold/);
+  let zero = Iroh.translate("let a = [10, 20]; a[0] /= 0; console.log(a[0]);", { to: "cpp" });
+  assert.equal(zero.report.ok, false);
+  assert.match(zero.report.unsupported[0].message, /element's int type cannot hold/);
+});
+
+checkBothWays(
+  "compound '/=' on a double variable",
+  "let x = 10.5; x /= 2; console.log(x);",
+  "5.25\n"
+);
+
+checkBothWays(
+  "compound '/=' by zero on a double variable yields Infinity",
+  "let x = 10.5; x /= 0; console.log(x);",
+  "Infinity\n"
+);
+
+checkBothWays(
+  "compound '/=' with a unit divisor on an int variable stays native",
+  "let x = 10; x /= 1; console.log(x); x /= -1; console.log(x);",
+  "10\n-10\n"
+);
+
+checkBothWays(
+  "compound '/=' with a unit divisor on an int array element stays native",
+  "let a = [10, 20]; a[0] /= -1; console.log(a[0]);",
+  "-10\n"
+);
+
+test("Python: a nested function writing an enclosing local declares it nonlocal", { skip: !HAS_PYTHON }, () => {
+  let js = "function outer() { let n = 1; function inner() { n = n + 1; return n; } return inner(); } console.log(outer());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /def inner\(\):\n        nonlocal n\n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "2\n");
+});
+
+test("Python: a nested compound write to an enclosing local declares it nonlocal", { skip: !HAS_PYTHON }, () => {
+  let js = "function outer() { let n = 1; function inner() { n += 10; return n; } inner(); return n; } console.log(outer());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /nonlocal n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "11\n");
+});
+
+test("Python: a nested write to an enclosing parameter declares it nonlocal", { skip: !HAS_PYTHON }, () => {
+  let js = "function outer(n) { function inner() { n = n + 1; return n; } return inner(); } console.log(outer(10));";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /nonlocal n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "11\n");
+});
+
+test("Python: a two-level nested write finds the middle def's local through the inner def", { skip: !HAS_PYTHON }, () => {
+  let js = "function a() { let n = 1; function b() { function c() { n = n + 1; return n; } return c(); } return b(); } console.log(a());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /def c\(\):\n            nonlocal n\n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "2\n");
+});
+
+test("Python: a name the enclosing def declares global is global in the nested def too, never nonlocal", { skip: !HAS_PYTHON }, () => {
+  // The enclosing def's own write takes `global g`, so g is NOT
+  // an enclosing binding: a nested def declaring `nonlocal g`
+  // would be a SyntaxError in Python (no binding for nonlocal).
+  // The scope stack records true locals only, so the nested def
+  // correctly takes `global` as well.
+  let js = "let g = 1; function outer() { g = 5; function inner() { g = g + 1; return g; } return inner(); } console.log(outer()); console.log(g);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.ok(out.code.indexOf("nonlocal") === -1, "no nonlocal may be emitted:\n" + out.code);
+  assert.match(out.code, /def inner\(\):\n        global g\n/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "6\n6\n");
+});
+
+test("Python: a nested def with its own local of the same name declares nothing (control)", { skip: !HAS_PYTHON }, () => {
+  let js = "function outer() { let n = 1; function inner() { let n = 5; n = n + 1; return n; } return inner(); } console.log(outer());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.ok(out.code.indexOf("nonlocal") === -1, "own local, no declaration:\n" + out.code);
+  assert.ok(out.code.indexOf("global n") === -1, "own local, no declaration:\n" + out.code);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "6\n");
+});
+
+test("Python: a nested def writing a true global still declares global, never nonlocal (control)", { skip: !HAS_PYTHON }, () => {
+  let js = "let g = 1; function outer() { function inner() { g = g + 1; return g; } return inner(); } console.log(outer());";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.ok(out.code.indexOf("nonlocal") === -1, "a global-only name must not be declared nonlocal:\n" + out.code);
+  assert.match(out.code, /global g/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "2\n");
+});
+
+test("Python: a non-finite value stored into an int variable prints with its JS spelling", { skip: !HAS_PYTHON }, () => {
+  let js = "let x = 10; x %= 0; console.log(x); let y = 10; y /= 0; console.log(y); let z = -10; z /= 0; console.log(z);";
+  let out = Iroh.translate(js, { to: "python" });
+  assert.equal(out.report.ok, true, JSON.stringify(out.report.unsupported));
+  assert.match(out.code, /__iroh_jsnum\(x\)/);
+  let run = runPython(out.code);
+  assert.equal(run.status, 0, "python failed: " + run.stderr + "\ncode:\n" + out.code);
+  assert.equal(run.stdout, "NaN\nInfinity\n-Infinity\n");
+});
+
+test("Python: a non-finite value reaching an int variable by plain assignment or return prints as NaN", { skip: !HAS_PYTHON }, () => {
+  let plain = Iroh.translate("let x = 10; x = x % 0; console.log(x);", { to: "python" });
+  assert.equal(plain.report.ok, true, JSON.stringify(plain.report.unsupported));
+  let runPlain = runPython(plain.code);
+  assert.equal(runPlain.status, 0, "python failed: " + runPlain.stderr + "\ncode:\n" + plain.code);
+  assert.equal(runPlain.stdout, "NaN\n");
+  let viaCall = Iroh.translate("function f() { return 0 / 0; } let x = 10; x = f(); console.log(x);", { to: "python" });
+  assert.equal(viaCall.report.ok, true, JSON.stringify(viaCall.report.unsupported));
+  let runCall = runPython(viaCall.code);
+  assert.equal(runCall.status, 0, "python failed: " + runCall.stderr + "\ncode:\n" + viaCall.code);
+  assert.equal(runCall.stdout, "NaN\n");
+});
+
+test("Python: a non-finite value stored into an int array element prints as NaN", { skip: !HAS_PYTHON }, () => {
+  let compound = Iroh.translate("let a = [10, 20]; a[0] %= 0; console.log(a[0]);", { to: "python" });
+  assert.equal(compound.report.ok, true, JSON.stringify(compound.report.unsupported));
+  let runCompound = runPython(compound.code);
+  assert.equal(runCompound.status, 0, "python failed: " + runCompound.stderr + "\ncode:\n" + compound.code);
+  assert.equal(runCompound.stdout, "NaN\n");
+  let plain = Iroh.translate("let a = [10, 20]; a[0] = a[0] % 0; console.log(a[0]);", { to: "python" });
+  assert.equal(plain.report.ok, true, JSON.stringify(plain.report.unsupported));
+  let runPlain = runPython(plain.code);
+  assert.equal(runPlain.status, 0, "python failed: " + runPlain.stderr + "\ncode:\n" + plain.code);
+  assert.equal(runPlain.stdout, "NaN\n");
+});
+
+test("Python: a stored NaN spells correctly at the concat, String() and template boundaries", { skip: !HAS_PYTHON }, () => {
+  let concat = Iroh.translate("let x = 10; x %= 0; console.log('v=' + x);", { to: "python" });
+  assert.equal(concat.report.ok, true, JSON.stringify(concat.report.unsupported));
+  let runConcat = runPython(concat.code);
+  assert.equal(runConcat.status, 0, "python failed: " + runConcat.stderr + "\ncode:\n" + concat.code);
+  assert.equal(runConcat.stdout, "v=NaN\n");
+  let str = Iroh.translate("let x = 10; x %= 0; console.log(String(x));", { to: "python" });
+  assert.equal(str.report.ok, true, JSON.stringify(str.report.unsupported));
+  let runStr = runPython(str.code);
+  assert.equal(runStr.status, 0, "python failed: " + runStr.stderr + "\ncode:\n" + str.code);
+  assert.equal(runStr.stdout, "NaN\n");
+  let tpl = Iroh.translate("let x = 10; x %= 0; console.log(`v=${x}`);", { to: "python" });
+  assert.equal(tpl.report.ok, true, JSON.stringify(tpl.report.unsupported));
+  let runTpl = runPython(tpl.code);
+  assert.equal(runTpl.status, 0, "python failed: " + runTpl.stderr + "\ncode:\n" + tpl.code);
+  assert.equal(runTpl.stdout, "v=NaN\n");
+});
+
+checkBothWays(
+  "a NaN stored in a double array element prints as NaN",
+  "let a = [10.5, 1.5]; a[0] %= 0; console.log(a[0]);",
+  "NaN\n"
+);
+
+checkBothWays(
+  "an Infinity stored in a double array element prints as Infinity",
+  "let a = [10.5, 1.5]; a[0] = a[0] / 0; console.log(a[0]);",
+  "Infinity\n"
+);
+
+checkBothWays(
+  "a remainder over a double array element compiles and runs",
+  "let a = [10.5, 1.5]; console.log(a[0] % 3);",
+  "1.5\n"
+);
+
+checkBothWays(
+  "a remainder by zero over a double array element prints as NaN",
+  "let a = [10.5, 1.5]; console.log(a[0] % 0);",
+  "NaN\n"
+);
+
+checkBothWays(
+  "a double array element in string concatenation",
+  "let a = [1.5, 2.5]; console.log('v=' + a[0]);",
+  "v=1.5\n"
+);
+
+checkBothWays(
+  "a bool array element prints as true",
+  "let a = [true, false]; console.log(a[0]);",
+  "true\n"
+);
+
+checkBothWays(
+  "a NaN stored in a double array element concatenates as NaN",
+  "let a = [10.5, 1.5]; a[0] %= 0; console.log('v=' + a[0]);",
+  "v=NaN\n"
+);
+
+checkBothWays(
+  "String() of a NaN stored in a double array element",
+  "let a = [10.5, 1.5]; a[0] %= 0; console.log(String(a[0]));",
+  "NaN\n"
+);

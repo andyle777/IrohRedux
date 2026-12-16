@@ -149,7 +149,11 @@
 // modules — a .mjs file, or --module — run through Iroh.traceModule(),
 // and the result line is the module namespace object. Relative imports
 // in a module resolve against the traced file; from stdin they resolve
-// against a temp directory and will usually fail.
+// against a temp directory and will usually fail. CommonJS files — a
+// .cjs file, or --cjs for a CommonJS .js file — also run through
+// Iroh.traceAsync(), with options.commonjs: the CommonJS bindings are
+// provided, anchored at the file, and the result line is the file's
+// module.exports.
 "use strict";
 
 const fs = require("node:fs");
@@ -298,6 +302,7 @@ function printUsage() {
   process.stderr.write(
     "Usage: iroh <file.js> [--events CALL,IF,VAR] [--no-result] [--analyze] [--scan]\n" +
     "       iroh <file.mjs> [--module] [--events CALL,IF,VAR]\n" +
+    "       iroh <file.cjs> [--events CALL,IF,VAR]\n" +
     "       iroh <file.py> [--lang python] [--scan]\n" +
     "       iroh <file.cpp> [--lang cpp] [--scan]\n" +
     "       iroh <file.iroh> [--lang irohscript] [--analyze]\n" +
@@ -336,7 +341,11 @@ function printUsage() {
     "so stdout stays pure JSON lines.\n" +
     "Use --events ALL (default) or a comma list of categories, e.g. CALL.\n" +
     ".mjs files (or --module) run as ES modules through Iroh.traceModule();\n" +
-    "everything else runs as a script through Iroh.traceAsync().\n" +
+    ".cjs files (or --cjs, for a CommonJS .js file) run as CommonJS\n" +
+    "through Iroh.traceAsync() with the five CommonJS bindings provided\n" +
+    "(exports, require, module, __filename, __dirname — require anchored\n" +
+    "at the file itself) and module.exports as the result; everything\n" +
+    "else runs as a script through Iroh.traceAsync().\n" +
     "--analyze appends an analysis line after the result line.\n" +
     "--scan appends ONE scan line { vectors, findings, scores, summary }\n" +
     "instead of the event flood; --include-events embeds the raw events\n" +
@@ -755,6 +764,7 @@ async function main() {
   let eventsArg = "ALL";
   let wantResult = true;
   let moduleFlag = false;
+  let cjsFlag = false;
   let analyzeFlag = false;
   let scanFlag = false;
   let includeEventsFlag = false;
@@ -785,6 +795,8 @@ async function main() {
       wantResult = false;
     } else if (arg === "--module") {
       moduleFlag = true;
+    } else if (arg === "--cjs") {
+      cjsFlag = true;
     } else if (arg === "--analyze") {
       analyzeFlag = true;
     } else if (arg === "--scan") {
@@ -873,6 +885,40 @@ async function main() {
   }
   if (moduleFlag && language !== "javascript") {
     process.stderr.write("--module is JavaScript-only\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && language !== "javascript") {
+    process.stderr.write("--cjs is JavaScript-only\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  // A file is CommonJS or an ES module, not both; and the directed
+  // and synthesized drivers have no CommonJS routing of their own, so
+  // --cjs with them (or with --translate, which never traces) is a
+  // usage error rather than a silently ignored flag.
+  if (cjsFlag && moduleFlag) {
+    process.stderr.write("--cjs cannot be combined with --module (a file is CommonJS or an ES module, not both)\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && directMode !== null) {
+    process.stderr.write("--cjs is not supported with --direct\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && synthesizeFlag) {
+    process.stderr.write("--cjs is not supported with --synthesize\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && translateTo !== null) {
+    process.stderr.write("--cjs cannot be combined with --translate (translation never traces)\n");
     printUsage();
     process.exitCode = 2;
     return;
@@ -1234,7 +1280,11 @@ async function main() {
     // Modules: an explicit --module, or a .mjs file. Scripts (including
     // top-level await) go through traceAsync(); modules through
     // traceModule(), with the file as the base for relative imports.
+    // CommonJS: an explicit --cjs, or a .cjs file — a script through
+    // traceAsync() with options.commonjs, the file as the require
+    // anchor; the result is the program's module.exports.
     let isModule = moduleFlag || (file !== null && file.endsWith(".mjs"));
+    let isCjs = cjsFlag || (file !== null && file.endsWith(".cjs"));
     let out;
     try {
       out = await withProgramOutputOnStderr(async () => {
@@ -1253,7 +1303,7 @@ async function main() {
             filename: file || undefined,
           });
         }
-        return await Iroh.traceAsync(code, {
+        let scriptOptions = {
           events: eventsArg,
           maxEvents: maxEvents,
           onEvent: (line) => {
@@ -1264,7 +1314,12 @@ async function main() {
               printEventLine(line, language);
             }
           },
-        });
+        };
+        if (isCjs) {
+          scriptOptions.commonjs = true;
+          scriptOptions.filename = file || undefined;
+        }
+        return await Iroh.traceAsync(code, scriptOptions);
       });
       result = Iroh.safeValue(out.result, 4, new Set());
     } catch (e) {
@@ -1293,11 +1348,16 @@ async function main() {
               filename: file || undefined,
             });
           }
-          return await Iroh.traceAsync(code, {
+          let secondOptions = {
             events: eventsArg,
             maxEvents: maxEvents,
             onEvent: (line) => { secondEvents.push(line); },
-          });
+          };
+          if (isCjs) {
+            secondOptions.commonjs = true;
+            secondOptions.filename = file || undefined;
+          }
+          return await Iroh.traceAsync(code, secondOptions);
         });
         secondResult = Iroh.safeValue(second.result, 4, new Set());
       } catch (e2) {

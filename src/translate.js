@@ -389,7 +389,36 @@ function makeJSEmitter(target, report, env, hints) {
   let isPy = target === "python";
   let lines = [];
   let indentLevel = 0;
-  let needs = { math: false, random: false, cmath: false, algorithm: false, stdexcept: false, cstdlib: false, sysexit: false, vectorHelper: false, unsupportedHelper: false, cout: false, jsmod: false, jsnum: false, jsbool: false, jsdiv: false };
+  let needs = { math: false, random: false, cmath: false, algorithm: false, stdexcept: false, cstdlib: false, sysexit: false, vectorHelper: false, unsupportedHelper: false, cout: false, jsmod: false, jsnum: false, jsbool: false, jsdiv: false, jsmodassign: false };
+  // Python global-write support (JS -> Python only): the names
+  // declared by top-level variable declarations in the program
+  // being emitted (computed in run()), and the stack of name sets
+  // bound by enclosing functions. A Python def that assigns a
+  // top-level name needs a `global` declaration for the write to
+  // reach the module-level binding (JS writes it directly);
+  // without one the name is local to the def, and even a read of
+  // it before the write raises UnboundLocalError.
+  let pyTopVars = null;
+  let pyScopeStack = [];
+  // Python non-finite spelling support (JS -> Python only): the
+  // names that may hold a double at runtime despite an int (or no)
+  // type in ctx.vars — assigned a double-typed value, a "%" or "/"
+  // result, or another such name, anywhere in the program
+  // (computed in run()). Python has no declared types, so the
+  // evidence type of a variable is only its FIRST value's shape;
+  // a NaN or Infinity stored into an int-evidenced variable later
+  // printed as "nan" / "inf" where JS prints "NaN" / "Infinity".
+  // At the string boundaries such a name is formatted by value
+  // through __iroh_jsnum, the same treatment intTypedWithUserCall
+  // gives a call-bearing expression. A may-analysis: over-
+  // inclusion costs only the by-value formatting (ints still
+  // print bare), never a wrong value.
+  let pyMayDouble = null;
+  // The element twin: array names whose ELEMENTS may hold a
+  // double the same way (a helper-valued store into an element
+  // of an int-evidenced array). Python lists are untyped, so the
+  // store lands; only the read's spelling was wrong.
+  let pyMayDoubleElem = null;
   let noted = {};
   function noteOnce(key, text) {
     if (!noted[key]) {
@@ -558,7 +587,7 @@ function makeJSEmitter(target, report, env, hints) {
   // comparisons). Mixed or unknown operands resolve to null: honest
   // unknown, handled per-boundary.
   function pyLogicalType(node) {
-    if (node.type !== "LogicalExpression") return inferType(node, ctx);
+    if (node.type !== "LogicalExpression") return jsTypeOf(node, ctx);
     let lt = pyLogicalType(node.left);
     let rt = pyLogicalType(node.right);
     if (lt !== null && lt === rt) return lt;
@@ -598,7 +627,63 @@ function makeJSEmitter(target, report, env, hints) {
     return false;
   }
   function intTypedWithUserCall(node) {
-    return inferType(node, ctx) === "int" && containsUserCall(node);
+    return jsTypeOf(node, ctx) === "int" && containsUserCall(node);
+  }
+
+  // This emitter's view of inferType, with one local addition: a
+  // computed element read on a variable typed std::vector<T> has
+  // the element type T. inferType types only the array itself, so
+  // an element read was "unknown" at every consumer in this
+  // emitter — a NaN stored in a double element printed as
+  // std::cout's "-nan" (C++) or Python's "nan" at the print
+  // boundary, a finite double element crashed Python string
+  // concatenation with a TypeError and failed to compile in C++,
+  // and "%" on a double element did not compile in C++ at all.
+  // The Follow-up 6 "%=" branch inlined this same lookup for its
+  // one target; here it is the emitter's general view of a read.
+  // (The shared inferType is untouched: the IrohScript/BASIC
+  // emitter keeps its own view — cppTypeOfExpr — and the reverse
+  // translators do not consult this one.)
+  function jsTypeOf(node, c) {
+    let cc = c || ctx;
+    let t = inferType(node, cc);
+    if (t === null && node && node.type === "MemberExpression" && node.computed &&
+        node.object.type === "Identifier") {
+      let vt = cc.vars[node.object.name];
+      let m = vt ? /^std::vector<(.+)>$/.exec(vt) : null;
+      if (m) t = m[1];
+    }
+    if (t === null && node && node.type === "BinaryExpression" &&
+        (node.operator === "%" || node.operator === "/")) {
+      // inferType's recursion types the operands with its own
+      // view, so a member-read operand was invisible to it and
+      // the whole expression came back unknown. Apply inferType's
+      // own stated rule for these two operators — the result is
+      // "double" when either operand is double, and also when
+      // both are int (a quotient is fractional in general, a
+      // remainder can be NaN) — to the emitter-view operand types.
+      let lt = jsTypeOf(node.left, cc);
+      let rt = jsTypeOf(node.right, cc);
+      if (lt === "double" || rt === "double") t = "double";
+      else if (lt === "int" && rt === "int") t = "double";
+    }
+    return t;
+  }
+
+  // Python boundaries: may this expression's value be a double
+  // at runtime despite an int (or absent) evidence type — a bare
+  // name in the may-double set, or an element read on an array in
+  // the may-double-element set (see run())? Such a value can be a
+  // NaN or an Infinity whose Python spelling differs from JS's,
+  // so the Python string boundaries format it by value.
+  function pyMayBeDouble(node) {
+    if (!node || !pyMayDouble) return false;
+    if (node.type === "Identifier") return !!pyMayDouble[node.name];
+    if (node.type === "MemberExpression" && node.computed &&
+        node.object.type === "Identifier") {
+      return !!(pyMayDoubleElem && pyMayDoubleElem[node.object.name]);
+    }
+    return false;
   }
 
   // Python helper: render an expression as a string for concatenation.
@@ -607,12 +692,13 @@ function makeJSEmitter(target, report, env, hints) {
   // bools, __iroh_jsnum for doubles (str() formats 1e16 as "1e+16",
   // where JS prints "10000000000000000").
   function pyStringOf(node) {
-    let t = inferType(node, ctx);
+    let t = jsTypeOf(node, ctx);
     if (node.type === "LogicalExpression") t = pyLogicalType(node);
     let s = expr(node, 16);
     if (t === "std::string") return s;
     if (t === "int") {
-      if (intTypedWithUserCall(node)) {
+      if (intTypedWithUserCall(node) ||
+          pyMayBeDouble(node)) {
         needs.jsnum = true;
         return "__iroh_jsnum(" + s + ")";
       }
@@ -620,6 +706,12 @@ function makeJSEmitter(target, report, env, hints) {
     }
     if (t === "bool") return '("true" if ' + s + ' else "false")';
     if (t === "double") {
+      needs.jsnum = true;
+      return "__iroh_jsnum(" + s + ")";
+    }
+    if (pyMayBeDouble(node)) {
+      // No evidence type, but the name may hold a double (see
+      // pyMayDouble): format by value like the int case above.
       needs.jsnum = true;
       return "__iroh_jsnum(" + s + ")";
     }
@@ -650,7 +742,7 @@ function makeJSEmitter(target, report, env, hints) {
   // concatenation — so literals and the bool ternary (whose arms are
   // literals) are wrapped in std::string(...).
   function cppStringOf(node) {
-    let t = inferType(node, ctx);
+    let t = jsTypeOf(node, ctx);
     let s = expr(node, 16);
     if (t === "std::string") {
       if (node.type === "Literal" && typeof node.value === "string") return "std::string(" + s + ")";
@@ -696,16 +788,19 @@ function makeJSEmitter(target, report, env, hints) {
         if (raw !== "") parts.push(JSON.stringify(raw));
         if (ii < node.expressions.length) {
           let e = node.expressions[ii];
-          let t = inferType(e, ctx);
+          let t = jsTypeOf(e, ctx);
           // A10: a && / || interpolates as its VALUE (the operand), not
           // as a forced bool — homogeneous bools still render "true"/
           // "false" exactly like before.
           if (e.type === "LogicalExpression") t = pyLogicalType(e);
           if (t === "std::string") {
             parts.push(expr(e, 16));
-          } else if (t === "int" && intTypedWithUserCall(e)) {
+          } else if (t === "int" && (intTypedWithUserCall(e) ||
+              pyMayBeDouble(e))) {
             // Value-aware formatting, as at the print boundary:
-            // a call inside may return a non-finite float.
+            // a call inside may return a non-finite float, and so
+            // may a double stored into an int-evidenced variable
+            // (see pyMayDouble).
             needs.jsnum = true;
             parts.push("__iroh_jsnum(" + expr(e, 16) + ")");
           } else if (t === "int") {
@@ -724,6 +819,11 @@ function makeJSEmitter(target, report, env, hints) {
               "template literal interpolation of an array in Python (JS joins with commas; Python str() prints brackets)",
               "TemplateLiteral"
             );
+          } else if (pyMayBeDouble(e)) {
+            // No evidence type, but the name may hold a double
+            // (see pyMayDouble): format by value, not str().
+            needs.jsnum = true;
+            parts.push("__iroh_jsnum(" + expr(e, 16) + ")");
           } else {
             // Unknown type: str() is JS ToString's closest honest
             // neighbour (an object prints its repr, not
@@ -750,7 +850,7 @@ function makeJSEmitter(target, report, env, hints) {
       if (raw !== "") parts.push("std::string(" + JSON.stringify(raw) + ")");
       if (ii < node.expressions.length) {
         let e = node.expressions[ii];
-        let t = inferType(e, ctx);
+        let t = jsTypeOf(e, ctx);
         if (t === "std::string") parts.push(expr(e, 16));
         else if (t === "int") parts.push("std::to_string(" + expr(e, 16) + ")");
         else if (t === "bool") parts.push("((" + expr(e, 16) + ') ? "true" : "false")');
@@ -803,9 +903,9 @@ function makeJSEmitter(target, report, env, hints) {
             args.push('"null"');
           } else if (a.type === "Literal" && typeof a.value === "boolean") {
             args.push(a.value ? '"true"' : '"false"');
-          } else if ((a.type === "LogicalExpression" ? pyLogicalType(a) : inferType(a, ctx)) === "bool") {
+          } else if ((a.type === "LogicalExpression" ? pyLogicalType(a) : jsTypeOf(a, ctx)) === "bool") {
             args.push('("true" if ' + expr(a, 16) + ' else "false")');
-          } else if (inferType(a, ctx) === "double") {
+          } else if (jsTypeOf(a, ctx) === "double") {
             // print() uses str(), which formats 1e16 as "1e+16"
             // where JS prints "10000000000000000".
             needs.jsnum = true;
@@ -814,6 +914,12 @@ function makeJSEmitter(target, report, env, hints) {
             // Evidence-typed int, but a call inside may return a
             // non-finite float (see intTypedWithUserCall): format
             // by value so it prints "NaN", not "nan".
+            needs.jsnum = true;
+            args.push("__iroh_jsnum(" + expr(a, 16) + ")");
+          } else if (pyMayBeDouble(a)) {
+            // The variable may hold a double despite its int (or
+            // absent) evidence (see pyMayDouble): a stored NaN or
+            // Infinity must print with its JS spelling.
             needs.jsnum = true;
             args.push("__iroh_jsnum(" + expr(a, 16) + ")");
           } else {
@@ -884,7 +990,7 @@ function makeJSEmitter(target, report, env, hints) {
       }
       if (name === "String") {
         if (isPy) {
-          let at = inferType(node.arguments[0], ctx);
+          let at = jsTypeOf(node.arguments[0], ctx);
           if (at === "double") {
             // str() formats 1e16 as "1e+16"; JS prints "10000000000000000".
             needs.jsnum = true;
@@ -894,9 +1000,12 @@ function makeJSEmitter(target, report, env, hints) {
             // str(True) is "True"; JS String(true) is "true".
             return '("true" if ' + expr(node.arguments[0], 16) + ' else "false")';
           }
-          if (at === "int" && intTypedWithUserCall(node.arguments[0])) {
+          if ((at === "int" && intTypedWithUserCall(node.arguments[0])) ||
+              pyMayBeDouble(node.arguments[0])) {
             // Same value-aware formatting as the print boundary:
-            // a later call may return a non-finite float.
+            // a later call may return a non-finite float, and so
+            // may a double stored into an int-evidenced variable
+            // (see pyMayDouble).
             needs.jsnum = true;
             return "__iroh_jsnum(" + expr(node.arguments[0], 16) + ")";
           }
@@ -913,11 +1022,11 @@ function makeJSEmitter(target, report, env, hints) {
         // JS number formatter. std::to_string(true) is "1", not
         // "true" — bools get the ternary. Ints and strings keep
         // std::to_string.
-        if (inferType(node.arguments[0], ctx) === "double") {
+        if (jsTypeOf(node.arguments[0], ctx) === "double") {
           needs.jsnum = true;
           return "__iroh_jsnum(" + expr(node.arguments[0], 16) + ")";
         }
-        if (inferType(node.arguments[0], ctx) === "bool") {
+        if (jsTypeOf(node.arguments[0], ctx) === "bool") {
           return "std::string(((" + expr(node.arguments[0], 16) + ') ? "true" : "false"))';
         }
         return "std::to_string(" + expr(node.arguments[0], 16) + ")";
@@ -989,6 +1098,18 @@ function makeJSEmitter(target, report, env, hints) {
     return false;
   }
 
+  // A divisor that is literally 1 or -1 (optionally signed):
+  // "x /= d" then stores exactly x or -x — integral, finite, and
+  // crash-free for every target value, the one compound-division
+  // shape an int-typed target can hold exactly.
+  function provablyUnitDivisor(node) {
+    if (node.type === "Literal") return typeof node.value === "number" && (node.value === 1 || node.value === -1);
+    if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
+      return provablyUnitDivisor(node.argument);
+    }
+    return false;
+  }
+
   function binaryExpr(node, parentPrec) {
     let op = node.operator;
     if (op === "instanceof" || op === "in") {
@@ -1014,8 +1135,8 @@ function makeJSEmitter(target, report, env, hints) {
       // C++ % is truncated like JS, but only for integers — % on
       // doubles does not compile. Route double operands through
       // std::fmod (also truncated, so the semantics match).
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       if (lt === "double" || rt === "double") {
         needs.cmath = true;
         return "std::fmod(" + expr(node.left, 16) + ", " + expr(node.right, 16) + ")";
@@ -1066,8 +1187,8 @@ function makeJSEmitter(target, report, env, hints) {
       // the quotient is computed in double — which is also the
       // type inferType reports for "/". The right operand keeps
       // the generic path's paren discipline below.
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       if (lt !== "double" && rt !== "double") {
         let divPrec = precedence(node);
         return "double(" + expr(node.left, 16) + ") / " + paren(expr(node.right, divPrec), node.right, divPrec);
@@ -1083,8 +1204,8 @@ function makeJSEmitter(target, report, env, hints) {
       // String concatenation: either side a string (or a string
       // literal) makes the whole `+` a concat. Python refuses str +
       // number at runtime, so route non-strings through pyStringOf.
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       let leftIsStr = lt === "std::string" || (node.left.type === "Literal" && typeof node.left.value === "string");
       let rightIsStr = rt === "std::string" || (node.right.type === "Literal" && typeof node.right.value === "string");
       if (leftIsStr || rightIsStr) {
@@ -1097,8 +1218,8 @@ function makeJSEmitter(target, report, env, hints) {
       // is const char*, so `"a" + 1` would compile as pointer
       // arithmetic — route everything through cppStringOf, which
       // wraps literals and bool ternaries in std::string(...).
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       let leftIsStr = lt === "std::string" || (node.left.type === "Literal" && typeof node.left.value === "string");
       let rightIsStr = rt === "std::string" || (node.right.type === "Literal" && typeof node.right.value === "string");
       if (leftIsStr || rightIsStr) {
@@ -1148,7 +1269,7 @@ function makeJSEmitter(target, report, env, hints) {
           }
         }
         if (isPy) return "[" + parts.join(", ") + "]";
-        let elemType = inferType(node.elements[0], ctx);
+        let elemType = jsTypeOf(node.elements[0], ctx);
         if (!elemType) {
           return unsupportedExpr(
             "array literal element type could not be determined in C++",
@@ -1197,7 +1318,7 @@ function makeJSEmitter(target, report, env, hints) {
         if (op === "<<=" || op === ">>=" || op === "&=" || op === "|=" || op === "^=") {
           // Exists in both languages.
         }
-        if (op === "%=" && !isPy && node.left.type === "Identifier") {
+        if (op === "%=" && !isPy && (node.left.type === "Identifier" || node.left.type === "MemberExpression")) {
           // x %= d in C++ is broken two ways, by the target's type.
           // A double-typed target: native %= does not compile at
           // all (no operator%= for doubles), for any divisor — the
@@ -1213,19 +1334,77 @@ function makeJSEmitter(target, report, env, hints) {
           // cppSignature's conflicts. (A variables type hint does
           // NOT select the rewrite: the declaration walk re-derives
           // ctx.vars from the initializer, overwriting the hint.)
-          // Identifier targets only: a member target would be
-          // evaluated twice by the rewrite, so those keep the
-          // native form.
-          let lt = inferType(node.left, ctx);
-          let rt = inferType(node.right, ctx);
+          // Member targets: the typable member in v1 is an array
+          // element — inferType types only the array itself, so
+          // the element type comes from the variable's
+          // std::vector<T>. A double element goes through
+          // __iroh_jsmodassign, whose reference parameter binds
+          // the element after ONE evaluation of the target (the
+          // plain rewrite would evaluate a[f()] twice); an int
+          // element with a possibly-zero divisor refuses, like
+          // the variable case. A member whose type is not knowable
+          // here (a property on an object — itself outside the v1
+          // scope) falls through to the native form, as before.
+          let lt = jsTypeOf(node.left, ctx);
+          if (lt === null && node.left.type === "MemberExpression" && node.left.computed && node.left.object.type === "Identifier") {
+            let vt = ctx.vars[node.left.object.name];
+            let vm = vt ? /^std::vector<(.+)>$/.exec(vt) : null;
+            if (vm) lt = vm[1];
+          }
+          let rt = jsTypeOf(node.right, ctx);
           if (lt === "double" && (rt === "int" || rt === "double")) {
             needs.cmath = true;
             let target = expr(node.left, 1);
+            if (node.left.type === "MemberExpression") {
+              needs.jsmodassign = true;
+              return "__iroh_jsmodassign(" + target + ", " + expr(node.right, 16) + ")";
+            }
             return target + " = std::fmod(" + target + ", " + expr(node.right, 16) + ")";
           }
           if (lt === "int" && rt === "int" && !provablyNonzero(node.right)) {
+            if (node.left.type === "MemberExpression") {
+              return unsupportedExpr(
+                "'%=' on '" + expr(node.left, 1) + "' with a divisor that may be zero: JS yields NaN, which the element's int type cannot hold (use a provably nonzero divisor, or keep the values in a double-typed array)",
+                "AssignmentExpression"
+              );
+            }
             return unsupportedExpr(
               "'%=' on '" + node.left.name + "' with a divisor that may be zero: JS yields NaN, which the variable's int type cannot hold (use a provably nonzero divisor, or keep the value in a double-typed variable)",
+              "AssignmentExpression"
+            );
+          }
+        }
+        if (op === "/=" && !isPy && (node.left.type === "Identifier" || node.left.type === "MemberExpression")) {
+          // x /= d in C++ on an int-typed target is broken more
+          // deeply than "%=": the quotient JS computes is a
+          // double — fractional in general (10 /= 4 stores 2.5),
+          // and NaN or an infinity for a zero divisor. Native /=
+          // on an int truncates the fraction silently (10 /= 4
+          // stored 2) and SIGFPEs on the zero divisor. There is
+          // no helper route like "%="'s: the result must be
+          // STORED in the target, and an int cannot hold the
+          // quotient, so an int target refuses — the "%="
+          // doctrine, except that a provably nonzero divisor
+          // does not rescue it (two ints' quotient is fractional
+          // in general, not merely unsafe at zero). The one exact
+          // native case is a divisor of literally 1 or -1. A
+          // double-typed target needs no branch: native /= on
+          // doubles IS the JS semantics — finite quotients exact,
+          // a zero divisor yields the infinities and NaN — and
+          // the "%=" helper exists only because "%" has no double
+          // form in C++ at all. (jsTypeOf types an array element
+          // target from the array's std::vector<T>, as in the
+          // "%=" branch.)
+          let lt = jsTypeOf(node.left, ctx);
+          if (lt === "int" && !provablyUnitDivisor(node.right)) {
+            if (node.left.type === "MemberExpression") {
+              return unsupportedExpr(
+                "'/=' on '" + expr(node.left, 1) + "': JS's quotient is fractional in general (and NaN or an infinity for a zero divisor), which the element's int type cannot hold (use a divisor of exactly 1 or -1, or keep the values in a double-typed array)",
+                "AssignmentExpression"
+              );
+            }
+            return unsupportedExpr(
+              "'/=' on '" + node.left.name + "': JS's quotient is fractional in general (and NaN or an infinity for a zero divisor), which the variable's int type cannot hold (use a divisor of exactly 1 or -1, or keep the value in a double-typed variable)",
               "AssignmentExpression"
             );
           }
@@ -1389,7 +1568,7 @@ function makeJSEmitter(target, report, env, hints) {
         ret = "void";
       } else {
         let types = [];
-        for (let ii = 0; ii < rets.length; ++ii) types.push(inferType(rets[ii], ctx));
+        for (let ii = 0; ii < rets.length; ++ii) types.push(jsTypeOf(rets[ii], ctx));
         let first = types[0];
         let allSame = first !== null;
         for (let ii = 1; ii < types.length; ++ii) {
@@ -1425,6 +1604,91 @@ function makeJSEmitter(target, report, env, hints) {
     return sig;
   }
 
+  // Collect a function's bound and written names for the Python
+  // `global` computation, without crossing nested-function
+  // boundaries (a nested function's assignments belong to it; its
+  // NAME is a binding here). "bound" is params + declared +
+  // assigned — Python's own rule for what makes a name local to a
+  // def. "writes" are the assigned names that are neither params
+  // nor declared in this function: candidates for a `global` line,
+  // subject to the top-level and enclosing-scope checks in
+  // emitFunction.
+  function pyFunctionNames(fnNode) {
+    let params = {};
+    let declared = {};
+    let assigned = [];
+    let assignedSeen = {};
+    function noteAssigned(name) {
+      if (!assignedSeen[name]) {
+        assignedSeen[name] = true;
+        assigned.push(name);
+      }
+    }
+    function walk(node) {
+      if (!node || typeof node.type !== "string") return;
+      switch (node.type) {
+        case "FunctionDeclaration":
+          if (node.id && node.id.type === "Identifier") declared[node.id.name] = true;
+          return;
+        case "FunctionExpression":
+        case "ArrowFunctionExpression":
+          return;
+        case "VariableDeclaration":
+          for (let ii = 0; ii < node.declarations.length; ++ii) {
+            let d = node.declarations[ii];
+            if (d.id && d.id.type === "Identifier") declared[d.id.name] = true;
+            if (d.init) walk(d.init);
+          }
+          return;
+        case "AssignmentExpression":
+          if (node.left.type === "Identifier") noteAssigned(node.left.name);
+          else walk(node.left);
+          walk(node.right);
+          return;
+        case "UpdateExpression":
+          if (node.argument.type === "Identifier") noteAssigned(node.argument.name);
+          return;
+        case "ForOfStatement":
+        case "ForInStatement":
+          if (node.left.type === "Identifier") noteAssigned(node.left.name);
+          else walk(node.left);
+          walk(node.right);
+          walk(node.body);
+          return;
+        default: {
+          let keys = Object.keys(node);
+          for (let ii = 0; ii < keys.length; ++ii) {
+            let v = node[keys[ii]];
+            if (Array.isArray(v)) {
+              for (let jj = 0; jj < v.length; ++jj) walk(v[jj]);
+            } else if (v && typeof v === "object") {
+              walk(v);
+            }
+          }
+          return;
+        }
+      }
+    }
+    for (let ii = 0; ii < fnNode.params.length; ++ii) {
+      let p = fnNode.params[ii];
+      if (p.type === "Identifier") params[p.name] = true;
+      else if (p.type === "AssignmentPattern" && p.left.type === "Identifier") params[p.left.name] = true;
+    }
+    if (fnNode.body) walk(fnNode.body);
+    let bound = {};
+    let pk = Object.keys(params);
+    for (let ii = 0; ii < pk.length; ++ii) bound[pk[ii]] = true;
+    let dk = Object.keys(declared);
+    for (let ii = 0; ii < dk.length; ++ii) bound[dk[ii]] = true;
+    for (let ii = 0; ii < assigned.length; ++ii) bound[assigned[ii]] = true;
+    let writes = [];
+    for (let ii = 0; ii < assigned.length; ++ii) {
+      let nm = assigned[ii];
+      if (!params[nm] && !declared[nm]) writes.push(nm);
+    }
+    return { bound: bound, writes: writes };
+  }
+
   // Emit a function body (a BlockStatement's statements) at the
   // current indent. An empty body gets `pass` (Python) / nothing (C++
   // braces are emitted by the caller).
@@ -1443,7 +1707,52 @@ function makeJSEmitter(target, report, env, hints) {
     if (isPy) {
       let params = paramList(fnNode.params);
       emitLine("def " + fnName + "(" + params.join(", ") + "):");
+      // A write to a name this def does not bind needs a
+      // declaration line: Python makes any assigned name local to
+      // the def, so without one the write — and any read of the
+      // name earlier in the same body — hits an UnboundLocalError
+      // where JS writes through to the outer binding. A name bound
+      // by an enclosing function is a closure write and takes
+      // `nonlocal` (Python's search for it skips the module scope,
+      // exactly as JS's write lands on the enclosing binding even
+      // when a top-level name shadows it); any other written name
+      // that resolves to a top-level declaration takes `global`.
+      let names = pyFunctionNames(fnNode);
+      let globals = [];
+      let nonlocals = [];
+      for (let ii = 0; ii < names.writes.length; ++ii) {
+        let nm = names.writes[ii];
+        let enclosed = false;
+        for (let jj = 0; jj < pyScopeStack.length; ++jj) {
+          if (pyScopeStack[jj][nm]) { enclosed = true; break; }
+        }
+        if (enclosed) nonlocals.push(nm);
+        else if (pyTopVars && pyTopVars[nm]) globals.push(nm);
+      }
+      if (globals.length > 0 || nonlocals.length > 0) {
+        indentLevel += 1;
+        if (globals.length > 0) emitLine("global " + globals.join(", "));
+        if (nonlocals.length > 0) emitLine("nonlocal " + nonlocals.join(", "));
+        indentLevel -= 1;
+      }
+      // The stack records this def's TRUE locals for the defs
+      // nested inside it: its bound names minus the ones declared
+      // `global` or `nonlocal` here. A name declared `global` is
+      // not an enclosing binding (a nested def's `nonlocal` search
+      // would find no binding for it and raise SyntaxError — the
+      // name resolves to the module, so the nested def takes
+      // `global` for it instead), and a name declared `nonlocal`
+      // lives in a further-out def, whose own stack entry is the
+      // binding a nested def's `nonlocal` must find.
+      let trueLocals = {};
+      let bk = Object.keys(names.bound);
+      for (let ii = 0; ii < bk.length; ++ii) {
+        let nm = bk[ii];
+        if (globals.indexOf(nm) === -1 && nonlocals.indexOf(nm) === -1) trueLocals[nm] = true;
+      }
+      pyScopeStack.push(trueLocals);
       emitBody(fnNode.body);
+      pyScopeStack.pop();
       return;
     }
     let sig = cppSignature(fnNode, fnName);
@@ -1489,6 +1798,49 @@ function makeJSEmitter(target, report, env, hints) {
       else return null;
     } else return null;
     return { name: name, start: start, op: test.operator, end: test.right, step: step };
+  }
+
+  // Python compound assignment: is re-emitting this target's text
+  // side-effect-free? A name is a plain read; a member chain is
+  // pure when every object step is pure and every computed key is
+  // a literal or a name. Anything else (a call anywhere in the
+  // chain) can run user code, and the rewrite in pyCompoundAssign
+  // reads the target before storing through it — two evaluations
+  // — so such targets keep the native form.
+  function pyPureTarget(node) {
+    if (node.type === "Identifier") return true;
+    if (node.type !== "MemberExpression") return false;
+    if (!pyPureTarget(node.object)) return false;
+    if (!node.computed) return true;
+    return node.property.type === "Literal" || node.property.type === "Identifier";
+  }
+
+  // JS -> Python "%=" and "/=" in statement position. The native
+  // forms diverge from JS: "%" is floored where JS's is truncated
+  // (-5 %= 3 stored 1; JS stores -2), a zero divisor raises
+  // ZeroDivisionError where JS yields NaN (%=) or the infinities
+  // (/=), and "/=" always stores a float (10 /= 5 stored 2.0,
+  // printing "2.0" where JS prints "2"). Route both through the
+  // binary operators' helpers — __iroh_jsmod / __iroh_jsdiv —
+  // which is also what "x = x % d" emits, so the compound and
+  // expanded forms can never disagree. Applies only where
+  // re-reading the target is side-effect-free (pyPureTarget); a
+  // target with a call in it keeps the native form. Returns the
+  // rewritten statement text, or null to keep the native form.
+  // (Nested, non-statement compound assignments are untouched:
+  // expr() still emits them natively, as before.)
+  function pyCompoundAssign(e) {
+    let target = null;
+    if (e.left.type === "Identifier" || (e.left.type === "MemberExpression" && pyPureTarget(e.left))) {
+      target = expr(e.left, 16);
+    }
+    if (target === null) return null;
+    if (e.operator === "%=") {
+      needs.jsmod = true;
+      return target + " = __iroh_jsmod(" + target + ", " + expr(e.right, 16) + ")";
+    }
+    needs.jsdiv = true;
+    return target + " = __iroh_jsdiv(" + target + ", " + expr(e.right, 16) + ")";
   }
 
   function stmt(node) {
@@ -1542,7 +1894,7 @@ function makeJSEmitter(target, report, env, hints) {
               emitLine(t + " " + d.id.name + ";");
             }
           } else if (d.init.type === "ArrayExpression") {
-            let elemType = d.init.elements.length > 0 ? inferType(d.init.elements[0], ctx) : null;
+            let elemType = d.init.elements.length > 0 ? jsTypeOf(d.init.elements[0], ctx) : null;
             if (!elemType && ctx.vars[d.id.name]) {
               let vt = ctx.vars[d.id.name];
               let m = /^std::vector<(.+)>$/.exec(vt);
@@ -1566,7 +1918,7 @@ function makeJSEmitter(target, report, env, hints) {
             // `auto` deduces a string literal as const char*, which
             // breaks `+` concatenation — declare strings (and
             // vectors) with their real type.
-            let t = inferType(d.init, ctx);
+            let t = jsTypeOf(d.init, ctx);
             if (t) ctx.vars[d.id.name] = t;
             let kind;
             if (t === "std::string") {
@@ -1617,14 +1969,14 @@ function makeJSEmitter(target, report, env, hints) {
             let piece;
             if (a.type === "Literal" && a.value === null) piece = '"null"';
             else if (a.type === "Literal" && typeof a.value === "boolean") piece = a.value ? '"true"' : '"false"';
-            else if (inferType(a, ctx) === "bool") piece = "((" + expr(a, 16) + ') ? "true" : "false")';
-            else if (inferType(a, ctx) === "double") {
+            else if (jsTypeOf(a, ctx) === "bool") piece = "((" + expr(a, 16) + ') ? "true" : "false")';
+            else if (jsTypeOf(a, ctx) === "double") {
               // std::cout defaults to 6 significant digits ("0.3"
               // for 0.1 + 0.2); JS prints "0.30000000000000004".
               needs.jsnum = true;
               piece = "__iroh_jsnum(" + expr(a, 16) + ")";
             }
-            else if (a.type === "ArrayExpression" || (inferType(a, ctx) || "").indexOf("std::vector<") === 0) {
+            else if (a.type === "ArrayExpression" || (jsTypeOf(a, ctx) || "").indexOf("std::vector<") === 0) {
               needs.vectorHelper = true;
               piece = null;
               emitLine("__iroh_print_vec(" + expr(a, 16) + ");");
@@ -1641,6 +1993,13 @@ function makeJSEmitter(target, report, env, hints) {
         if (isPy && e.type === "UpdateExpression") {
           emitLine(expr(e.argument, 16) + (e.operator === "++" ? " += 1" : " -= 1"));
           return;
+        }
+        if (isPy && e.type === "AssignmentExpression" && (e.operator === "%=" || e.operator === "/=")) {
+          let rewritten = pyCompoundAssign(e);
+          if (rewritten !== null) {
+            emitLine(rewritten);
+            return;
+          }
         }
         if (isPy) {
           let s = expr(e, 16);
@@ -1902,6 +2261,85 @@ function makeJSEmitter(target, report, env, hints) {
   }
 
   function run(ast) {
+    if (isPy) {
+      // Top-level variable names, for the `global` computation in
+      // emitFunction: collected from the whole program up front,
+      // because functions are hoisted and emitted before the
+      // declarations they may write to.
+      pyTopVars = {};
+      pyScopeStack = [];
+      for (let ii = 0; ii < ast.body.length; ++ii) {
+        let s = ast.body[ii];
+        if (s.type === "VariableDeclaration") {
+          for (let jj = 0; jj < s.declarations.length; ++jj) {
+            let d = s.declarations[jj];
+            if (d.id && d.id.type === "Identifier") pyTopVars[d.id.name] = true;
+          }
+        }
+      }
+      // The may-double set (see pyMayDouble above): every
+      // declaration-with-initializer and every assignment to a
+      // bare name, anywhere in the program (function bodies
+      // included — the set is name-based, like pyTopVars), then a
+      // fixpoint over name-to-name copies. A "%=" or "/=" store
+      // counts unconditionally: JS "%" and "/" results are
+      // double-typed even from int operands (jsTypeOf's binary
+      // rule), which is exactly the helper-store shape — "x %= 0"
+      // leaves a float NaN in an int-evidenced variable.
+      pyMayDouble = {};
+      pyMayDoubleElem = {};
+      let stores = [];
+      (function scan(node) {
+        if (!node || typeof node.type !== "string") return;
+        if (node.type === "VariableDeclaration") {
+          for (let ii = 0; ii < node.declarations.length; ++ii) {
+            let d = node.declarations[ii];
+            if (d.id && d.id.type === "Identifier" && d.init) {
+              stores.push({ name: d.id.name, op: "=", value: d.init });
+            }
+          }
+        } else if (node.type === "AssignmentExpression" && node.left.type === "Identifier") {
+          stores.push({ name: node.left.name, op: node.operator, value: node.right });
+        } else if (node.type === "AssignmentExpression" && node.left.type === "MemberExpression" &&
+                   node.left.computed && node.left.object.type === "Identifier") {
+          stores.push({ elemOf: node.left.object.name, op: node.operator, value: node.right });
+        }
+        let keys = Object.keys(node);
+        for (let ii = 0; ii < keys.length; ++ii) {
+          let v = node[keys[ii]];
+          if (Array.isArray(v)) {
+            for (let jj = 0; jj < v.length; ++jj) scan(v[jj]);
+          } else if (v && typeof v === "object") {
+            scan(v);
+          }
+        }
+      })(ast);
+      function storeValueMayBeDouble(value) {
+        if (jsTypeOf(value, ctx) === "double") return true;
+        if (value.type === "Identifier") return !!pyMayDouble[value.name];
+        if (value.type === "MemberExpression" && value.computed && value.object.type === "Identifier") {
+          return !!pyMayDoubleElem[value.object.name];
+        }
+        return false;
+      }
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (let ii = 0; ii < stores.length; ++ii) {
+          let st = stores[ii];
+          let set = st.elemOf ? pyMayDoubleElem : pyMayDouble;
+          let key = st.elemOf || st.name;
+          if (set[key]) continue;
+          let isDouble = false;
+          if (st.op === "%=" || st.op === "/=") isDouble = true;
+          else if (storeValueMayBeDouble(st.value)) isDouble = true;
+          if (isDouble) {
+            set[key] = true;
+            grew = true;
+          }
+        }
+      }
+    }
     // Hoist top-level function declarations first (JS hoisting):
     // a call before the textual declaration works in JS, so the
     // target must define the function first too.
@@ -2091,6 +2529,22 @@ function makeJSEmitter(target, report, env, hints) {
       header.push("    std::cout << v[i];");
       header.push("  }");
       header.push("  std::cout << \"]\";");
+      header.push("}");
+    }
+    if (needs.jsmodassign) {
+      // __iroh_jsmodassign: "%=" on a double-typed member target
+      // (an array element). Native %= does not compile for
+      // doubles, and the plain "t = std::fmod(t, b)" rewrite
+      // would evaluate the target twice — the reference
+      // parameter binds the element after one evaluation, so
+      // a[f()] %= d runs f() once, as JS does. Returns the
+      // stored value, so the assignment keeps its expression
+      // value. <cmath> comes from needs.cmath, set at the use
+      // site alongside this flag.
+      header.push("");
+      header.push("double __iroh_jsmodassign(double& t, double b) {");
+      header.push("  t = std::fmod(t, b);");
+      header.push("  return t;");
       header.push("}");
     }
     if (needs.jsnum) {

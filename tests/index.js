@@ -12,6 +12,10 @@
 //                             runtime features that needed no syntax change.
 //   tests/trace.test.js     — the modern one-shot SDK: Iroh.trace() /
 //                             traceAsync(), including top-level await.
+//   tests/cjs.test.js       — CommonJS tracing: options.commonjs on
+//                             trace()/traceAsync() (the five bindings,
+//                             module.exports as the result) and the
+//                             CLI's .cjs / --cjs routing.
 //   tests/modules.test.js    — ES modules: Iroh.traceModule().
 //   tests/decorators.test.js — the TC39 decorators proposal.
 //   tests/analyze.test.js    — the 0.8.0 AI analysis layer: findings,
@@ -206,6 +210,7 @@ legs.push(
       "tests/cli.test.js",
       "tests/modern.test.js",
       "tests/trace.test.js",
+      "tests/cjs.test.js",
       "tests/modules.test.js",
       "tests/decorators.test.js",
       "tests/analyze.test.js",

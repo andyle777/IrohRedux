@@ -55,7 +55,16 @@ the program's completion value, live (not serialized). Options: `events`
 (`"ALL"` by default, an array of category names, or a comma string),
 `onEvent(event)` (called for every event as it fires), and `stageOptions`
 (passed to the Stage: `ecmaVersion`, `allowHashBang`, `sourceType`,
-`allowAwaitOutsideFunction`). A parse error throws before running; a
+`allowAwaitOutsideFunction`). One more option, `commonjs` (Node only),
+runs the program as CommonJS: the runner provides the five CommonJS
+bindings (`exports`, `require`, `module`, `__filename`, `__dirname`),
+with `require` anchored at the `filename` option — which is therefore
+required — and the result is the program's `module.exports` instead of
+its completion value. It is opt-in only: without it, scripts run with
+no CommonJS bindings, exactly as before. (In the ESM and browser
+bundles the synchronous `trace()` has no require to anchor with and
+says so; `traceAsync()` loads one and works in every Node bundle.)
+A parse error throws before running; a
 runtime error throws with the events that fired before it attached as
 `error.events`. Module code (`import`/`export`, `import.meta`) and
 top-level `await` are rejected with a pointer at `traceModule()` /
@@ -614,6 +623,12 @@ the generated text form of this file). Flags take a value with
 - `--no-result` — skip the result line.
 - `--module` — trace as an ES module (JavaScript only;
   `.mjs` files imply it).
+- `--cjs` — trace as CommonJS (JavaScript only; `.cjs` files
+  imply it). For a CommonJS `.js` file: the five CommonJS
+  bindings are provided, anchored at the file, and the result
+  line is its `module.exports`. Not supported with `--direct`
+  or `--synthesize`, and not combinable with `--module` or
+  `--translate`.
 - `--analyze` — append an analysis line after the result line.
 - `--scan` — print ONE scan line
   `{ vectors, findings, scores, summary }` instead of the event

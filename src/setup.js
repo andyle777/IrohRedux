@@ -159,6 +159,68 @@ function createTraceRun(iroh, code, options) {
   return { stage: stage, events: events };
 }
 
+// The CommonJS environment for one traced file (options.commonjs):
+// a real require anchored at the file — createRequire(filename), so
+// relative specifiers resolve against the file's own directory,
+// exactly as Node resolves them for the file itself — a fresh module
+// object, and the file's __filename/__dirname. The synchronous
+// builder uses this process's own require, which only the CommonJS
+// bundle has (the pattern utils.js and irohscript-bridge.js already
+// use for node: builtins): it returns null in the ESM and browser
+// bundles, and trace() reports that as a clear error pointing at
+// traceAsync(). The async builder loads the builtins through
+// nodeImport() instead, so it works in every Node bundle; it rejects
+// with a clear error outside Node.
+function buildCjsEnv(requireFn, pathFn, filename) {
+  let abs = pathFn.resolve(filename);
+  let moduleObj = { exports: {} };
+  return {
+    require: requireFn(abs),
+    module: moduleObj,
+    exports: moduleObj.exports,
+    filename: abs,
+    dirname: pathFn.dirname(abs),
+  };
+}
+
+function buildCjsEnvSync(filename) {
+  if (typeof require !== "function") return null;
+  try {
+    return buildCjsEnv(require("node:module").createRequire, require("node:path"), filename);
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildCjsEnvAsync(filename) {
+  return Promise.all([nodeImport("node:module"), nodeImport("node:path")]).then(
+    function(mods) {
+      return buildCjsEnv(mods[0].createRequire, mods[1], filename);
+    },
+    function(e) {
+      throw new Error(
+        "CommonJS tracing requires Node.js — the node:module builtin could not be loaded (" +
+        (e && e.message ? e.message : String(e)) + ")"
+      );
+    }
+  );
+}
+
+// options.commonjs without options.filename is a defined error, not
+// a ReferenceError from the first relative require and not a silent
+// fallback to some other anchor: relative require() calls resolve
+// against the traced file's own directory, so the trace needs the
+// file's real path.
+function requireCjsFilename(options, entryName) {
+  if (!options.filename || typeof options.filename !== "string") {
+    throw new Error(
+      entryName + " with options.commonjs requires options.filename: relative require() " +
+      "calls resolve against the traced file's own directory, so the trace needs the " +
+      "file's real path as their anchor"
+    );
+  }
+}
+
 // Compile a Stage's generated script into a runnable function. The
 // generated script starts with `const $$STx<n> = Iroh.stages[...]` —
 // it needs an `Iroh` binding in scope that is this instance. eval()
@@ -181,7 +243,8 @@ function createTraceRun(iroh, code, options) {
 // — which is the generated header, the first statement of the script
 // — via a function, because in a replacement string `$$` means a
 // literal `$`.
-function compileRunner(iroh, stage, allowAsync) {
+function compileRunner(iroh, stage, allowAsync, cjsEnv) {
+  if (cjsEnv) return compileCjsRunner(iroh, stage, allowAsync, cjsEnv);
   function rewriteHeader(script, name) {
     if (name === "Iroh") return script;
     return script.replace("Iroh.stages[", () => name + ".stages[");
@@ -239,6 +302,94 @@ function compileRunner(iroh, stage, allowAsync) {
   }
 }
 
+// The CommonJS variant of compileRunner (options.commonjs): the
+// generated script runs inside a Function whose parameters are the
+// five CommonJS bindings plus the Iroh instance — the same wrapper
+// shape Node itself wraps a CommonJS file in — and the caller
+// supplies the bindings from a buildCjsEnv*() environment. Three
+// deliberate differences from the plain script runner, each matching
+// Node's own CommonJS semantics:
+//   - no "use strict" prepend: Node runs a CommonJS file sloppy
+//     unless the file opts into strict mode itself, so the wrapper
+//     does not force it (the plain runner's strictness is the
+//     eval-based usage it mirrors, not Node's file semantics);
+//   - the completion value is module.exports, read after the body
+//     has run (for the async wrapper: after the body's awaits have
+//     settled, since the body sits inside the async IIFE) — a
+//     CommonJS program's result IS its exports, not its last
+//     expression value ($$frameValue is still computed, unused);
+//   - the wrapper is invoked with `this` set to module.exports,
+//     Node's top-level `this` for a CommonJS file (the async IIFE
+//     gets it through .call(module.exports)).
+// The Iroh-collision retries mirror compileRunner's: sync retries
+// under $$Iroh when the program declares its own Iroh; the async
+// wrapper always runs under $$Iroh (the TDZ reason in compileRunner's
+// comment applies unchanged — the header sits inside the IIFE) and
+// falls back to Iroh when the program declared $$Iroh itself. A
+// program declaring its own top-level `const require` (or module,
+// exports, __filename, __dirname) is a SyntaxError here exactly as
+// it is under Node's wrapper — that failure is faithful, not a gap.
+// The returned runner still takes just the Iroh instance, so every
+// existing caller (trace, traceAsync, the director, the synthesiser,
+// the translator's evidence run) invokes it the same way.
+function compileCjsRunner(iroh, stage, allowAsync, env) {
+  function rewriteHeader(script, name) {
+    if (name === "Iroh") return script;
+    return script.replace("Iroh.stages[", () => name + ".stages[");
+  }
+  function syncSource(name) {
+    return rewriteHeader(stage.script, name) + "\n; return module.exports;";
+  }
+  function asyncSource(name) {
+    return "return (async function() {\n" + rewriteHeader(stage.script, name) + "\n; return module.exports;\n}).call(module.exports);";
+  }
+  function build(name, source) {
+    return new Function("exports, require, module, __filename, __dirname, " + name, source);
+  }
+  let fn;
+  if (allowAsync) {
+    try {
+      fn = build("$$Iroh", asyncSource("$$Iroh"));
+    } catch (e) {
+      if (
+        e instanceof SyntaxError &&
+        e.message.indexOf("'$$Iroh' has already been declared") !== -1
+      ) {
+        fn = build("Iroh", asyncSource("Iroh"));
+      } else {
+        throw e;
+      }
+    }
+  } else {
+    try {
+      fn = build("Iroh", syncSource("Iroh"));
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+      let msg = e.message;
+      if (msg.indexOf("'Iroh' has already been declared") !== -1) {
+        fn = build("$$Iroh", syncSource("$$Iroh"));
+      } else if (msg.indexOf("may appear only with 'sourceType: module'") !== -1) {
+        throw new Error(
+          "This program uses import/export — trace it with Iroh.traceModule(); CommonJS mode runs scripts only"
+        );
+      } else {
+        throw e;
+      }
+    }
+  }
+  return function(irohInstance) {
+    return fn.call(
+      env.exports,
+      env.exports,
+      env.require,
+      env.module,
+      env.filename,
+      env.dirname,
+      irohInstance
+    );
+  };
+}
+
 // One-shot tracing — the modern SDK entry point. Runs `code` through a
 // Stage and returns { events, result }: `events` is the list of plain
 // event objects (same shape as the CLI's JSON lines — see
@@ -250,6 +401,16 @@ function compileRunner(iroh, stage, allowAsync) {
 //   stageOptions: passed to the Stage (ecmaVersion, allowHashBang,
 //           sourceType, allowAwaitOutsideFunction). sourceType
 //           "module" is rejected here — use traceModule().
+//   commonjs: run the program as CommonJS (Node only): the runner
+//           provides the five CommonJS bindings (exports, require,
+//           module, __filename, __dirname) with require anchored at
+//           `filename`, and the result is module.exports instead of
+//           the completion value. Requires `filename`. Opt-in only —
+//           without it, scripts run with no CommonJS bindings,
+//           exactly as before.
+//   filename: the traced file's real path. Required with commonjs;
+//           traceModule() also uses it as the base for relative
+//           imports.
 // A parse error throws before running; a runtime error throws with the
 // events that fired before it attached as error.events. Top-level
 // await and modules are rejected with a pointer at traceAsync() /
@@ -264,9 +425,25 @@ export function trace(code, options) {
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
     throw new Error("Iroh.trace() cannot run modules — use Iroh.traceModule()");
   }
+  // CommonJS mode is validated before anything runs: a missing
+  // filename is a defined error (requireCjsFilename), and the
+  // synchronous environment needs this process's own require — in
+  // the ESM and browser bundles there is none, so the error points
+  // at traceAsync(), which loads one asynchronously.
+  let cjsEnv = null;
+  if (options.commonjs) {
+    requireCjsFilename(options, "Iroh.trace()");
+    cjsEnv = buildCjsEnvSync(options.filename);
+    if (cjsEnv === null) {
+      throw new Error(
+        "Iroh.trace() cannot run CommonJS in this build: it has no synchronous require " +
+        "(the ESM and browser bundles) — use Iroh.traceAsync(), which loads one"
+      );
+    }
+  }
   let iroh = this;
   let run = createTraceRun(iroh, code, options);
-  let runner = compileRunner(iroh, run.stage, false);
+  let runner = compileRunner(iroh, run.stage, false, cjsEnv);
   let result;
   try {
     result = withProgramOutputOnStderr(function() {
@@ -324,6 +501,10 @@ export const runInternals = { createTraceRun, compileRunner, importTracedModule,
 // returning, so events from async continuations (await, promises) are
 // included — and so top-level `await` in scripts works, via the async
 // wrapper in compileRunner. The returned `result` is the awaited value.
+// options.commonjs runs the program as CommonJS, as in trace() — the
+// result is then module.exports (awaited like any other value, so an
+// exported promise resolves) — except that the environment here is
+// built asynchronously, so CommonJS mode works in every Node bundle.
 // Written as a plain Promise chain (no async/await syntax) because the
 // browser bundle is transpiled by buble, which cannot compile async
 // functions. The run goes through withProgramOutputOnStderrAsync: the
@@ -336,6 +517,29 @@ export function traceAsync(code, options) {
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
     return Promise.reject(new Error("Iroh.traceAsync() cannot run modules — use Iroh.traceModule()"));
   }
+  // CommonJS mode (options.commonjs): the environment's require is
+  // loaded asynchronously (buildCjsEnvAsync), so it works in every
+  // Node bundle — unlike trace(), which needs the bundle's own
+  // synchronous require. A missing filename rejects, like every
+  // other failure-before-running in this entry point.
+  if (options.commonjs) {
+    let iroh = this;
+    try {
+      requireCjsFilename(options, "Iroh.traceAsync()");
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return buildCjsEnvAsync(options.filename).then(function(env) {
+      return traceAsyncRun(iroh, code, options, env);
+    });
+  }
+  return traceAsyncRun(this, code, options, null);
+}
+
+// The body of traceAsync(), with the CommonJS environment (or null)
+// already built. Split out so the async env load above does not
+// duplicate the run machinery.
+function traceAsyncRun(iroh, code, options, cjsEnv) {
   // Top-level await needs allowAwaitOutsideFunction at parse time.
   let stageOptions = Object.assign({}, options.stageOptions, {
     allowAwaitOutsideFunction: true,
@@ -344,7 +548,6 @@ export function traceAsync(code, options) {
   // parse errors) — but traceAsync() returns a promise, so a sync
   // throw would escape assert.rejects and any .catch on the caller.
   // Reject instead.
-  let iroh = this;
   let run;
   try {
     run = createTraceRun(iroh, code, Object.assign({}, options, {
@@ -353,7 +556,7 @@ export function traceAsync(code, options) {
   } catch (e) {
     return Promise.reject(e);
   }
-  let runner = compileRunner(iroh, run.stage, true);
+  let runner = compileRunner(iroh, run.stage, true, cjsEnv);
   return withProgramOutputOnStderrAsync(function() {
     let result;
     try {
