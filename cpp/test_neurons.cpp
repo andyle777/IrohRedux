@@ -15,7 +15,9 @@
 // Build & run:  g++ -std=c++17 -Wall -Wextra test_neurons.cpp -o test_neurons && ./test_neurons
 // (or `make test` in this directory).
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -49,12 +51,47 @@ static std::string predictJson(const PerceptronPrediction& r) {
   return analyzeJsonStringify(mkJsonObj(std::move(o)));
 }
 
+// CI #336: trained weights and bias are compared numerically with a
+// 1e-9 absolute tolerance instead of by exact string equality of
+// their serialized form. The expectations came from the JS oracle;
+// another compiler's floating-point arithmetic can differ in the
+// last bits (~1e-18 observed on GitHub's g++), which changed the
+// serialized text — and failed the check — for values that were
+// numerically right. Update counts and labels stay exact.
+static const double kTrainedFpTolerance = 1e-9;
+
+static void checkWeightsNear(const Perceptron& p, const char* expWeights,
+                             const char* name) {
+  g_checks += 1;
+  Json expJson = detail::JsonParser(expWeights).parse();
+  const Json::Array& exp = expJson.as_array();
+  bool ok = exp.size() == 5;
+  for (int i = 0; ok && i < 5; ++i) {
+    if (std::fabs(p.weights[i] - exp[i].as_number()) > kTrainedFpTolerance)
+      ok = false;
+  }
+  if (ok) return;
+  g_failures += 1;
+  std::fprintf(stderr, "FAIL %s (%s):\n  expected: %s\n  actual:   %s\n",
+               name, "weights", expWeights, weightsJson(p).c_str());
+}
+
+static void checkBiasNear(double actual, const char* expBias,
+                          const char* name) {
+  g_checks += 1;
+  double expected = std::strtod(expBias, nullptr);
+  if (std::fabs(actual - expected) <= kTrainedFpTolerance) return;
+  g_failures += 1;
+  std::fprintf(stderr, "FAIL %s (%s):\n  expected: %s\n  actual:   %s\n",
+               name, "bias", expBias, analyzeNumToString(actual).c_str());
+}
+
 static void checkTrained(const char* name, const Perceptron& p, int updates,
                          const char* expUpdates, const char* expWeights,
                          const char* expBias) {
   checkStrEq(std::to_string(updates), expUpdates, "updates", name);
-  checkStrEq(weightsJson(p), expWeights, "weights", name);
-  checkStrEq(analyzeNumToString(p.bias), expBias, "bias", name);
+  checkWeightsNear(p, expWeights, name);
+  checkBiasNear(p.bias, expBias, name);
 }
 
 // Set A — tests/analyze.test.js's synthetic task: 20 samples, the
