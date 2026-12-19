@@ -149,7 +149,11 @@
 // modules — a .mjs file, or --module — run through Iroh.traceModule(),
 // and the result line is the module namespace object. Relative imports
 // in a module resolve against the traced file; from stdin they resolve
-// against a temp directory and will usually fail.
+// against a temp directory and will usually fail. CommonJS files — a
+// .cjs file, or --cjs for a CommonJS .js file — also run through
+// Iroh.traceAsync(), with options.commonjs: the CommonJS bindings are
+// provided, anchored at the file, and the result line is the file's
+// module.exports.
 "use strict";
 
 const fs = require("node:fs");
@@ -188,17 +192,117 @@ function errorLine(e, message) {
 }
 
 function printLine(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+  // The CLI's own JSONL output must bypass the stdout redirect in
+  // withProgramOutputOnStderr: during a traced run
+  // process.stdout.write points at stderr, so printLine writes
+  // through the original function captured at load.
+  ORIG_STDOUT_WRITE(JSON.stringify(obj) + "\n");
 }
 
 function printEventLine(event, language) {
   printLine(Object.assign({}, event, { language: language }));
 }
 
+// Minor fix (2026-11-22), finished in self-scan round 3.1: keep
+// stdout a pure JSONL stream on the JavaScript leg too. Every other
+// leg (python, irohscript, basic, cpp) runs the traced program as a
+// child process with the program's stdout redirected to stderr while
+// it runs, so its own prints never mix into the event lines. The
+// JavaScript leg runs in-process, so a traced program's console.log
+// wrote to real stdout, interleaving plain program output with the
+// JSON lines -- breaking the lines-are-JSON contract the docs
+// promise and the CLI tests rely on (tests/cli.test.js parses every
+// stdout line).
+//
+// For the duration of the traced run every stdout-writing console
+// method is swapped for the same method of one Console instance
+// bound to stderr, and process.stdout.write is pointed at stderr
+// too — a traced program writing to stdout directly bypasses
+// console entirely. The CLI's own output goes through printLine,
+// which writes through the original stdout function captured at
+// load, so the swap never touches it. translate() already silences
+// console output for its evidence trace (src/translate.js); this
+// is the same idea for the CLI run paths: --direct, --synthesize,
+// the plain trace, and the --verify second run.
+//
+// One shared instance, not one swap per method: table formatting,
+// timer labels, counters and group indentation all carry
+// per-instance state, so timeEnd must share its instance with
+// time, countReset with count, and groupEnd with group —
+// redirecting timeEnd alone would make every timer "does not
+// exist". The redirect is explicit for every stdout-writing
+// method rather than relying on Node's internals: on Node 24 most
+// of these already landed on stderr indirectly (table / timeEnd /
+// timeLog / count / group route through the swapped console.log,
+// dirxml / clear through the swapped process.stdout.write), but
+// that is an implementation detail of Node's Console, not a
+// contract — the explicit redirect holds whatever Node does
+// internally. console.warn / console.error / console.assert /
+// console.trace already write to stderr, so they are left alone;
+// console.profile / profileEnd / timeStamp / context / createTask
+// write nothing without the inspector attached, so they need no
+// redirect either.
+const ORIG_STDOUT_WRITE = process.stdout.write.bind(process.stdout);
+const STDERR_CONSOLE = new console.Console({ stdout: process.stderr, stderr: process.stderr });
+// Every console method that writes to stdout in Node (measured on
+// Node 24; see the round-3.1 report). The stateful partners (time,
+// countReset, groupEnd) write nothing themselves but must share
+// the instance, or their state goes missing.
+const STDOUT_CONSOLE_METHODS = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+const ORIG_CONSOLE_METHODS = {};
+for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+  ORIG_CONSOLE_METHODS[STDOUT_CONSOLE_METHODS[ii]] = console[STDOUT_CONSOLE_METHODS[ii]];
+}
+async function withProgramOutputOnStderr(fn) {
+  for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+    let m = STDOUT_CONSOLE_METHODS[ii];
+    console[m] = STDERR_CONSOLE[m].bind(STDERR_CONSOLE);
+  }
+  // process.stdout.write bypasses console entirely, so a traced
+  // program writing to stdout directly would still break the
+  // contract. Point it at stderr for the run; printLine bypasses
+  // this through ORIG_STDOUT_WRITE, so the CLI's own event /
+  // result lines still land on stdout.
+  let origStdoutWrite = process.stdout.write;
+  process.stdout.write = function (chunk, encoding, callback) {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    return process.stderr.write(chunk, encoding, callback);
+  };
+  // fs.writeSync(1, …) / fs.write(1, …) bypass BOTH swaps above:
+  // they write to the raw descriptor, never touching
+  // process.stdout.write (a module program can reach them through
+  // its imports — the round-3.1 follow-up). Rewrite an fd-1 first
+  // argument to fd 2 for the run, the same swap-and-restore shape
+  // as the other routes; any other fd passes through untouched.
+  let origFsWriteSync = fs.writeSync;
+  let origFsWrite = fs.write;
+  fs.writeSync = function (fd, ...rest) {
+    return origFsWriteSync.call(this, fd === 1 ? 2 : fd, ...rest);
+  };
+  fs.write = function (fd, ...rest) {
+    return origFsWrite.call(this, fd === 1 ? 2 : fd, ...rest);
+  };
+  try {
+    return await fn();
+  } finally {
+    for (let ii = 0; ii < STDOUT_CONSOLE_METHODS.length; ++ii) {
+      let m = STDOUT_CONSOLE_METHODS[ii];
+      console[m] = ORIG_CONSOLE_METHODS[m];
+    }
+    process.stdout.write = origStdoutWrite;
+    fs.writeSync = origFsWriteSync;
+    fs.write = origFsWrite;
+  }
+}
+
 function printUsage() {
   process.stderr.write(
     "Usage: iroh <file.js> [--events CALL,IF,VAR] [--no-result] [--analyze] [--scan]\n" +
     "       iroh <file.mjs> [--module] [--events CALL,IF,VAR]\n" +
+    "       iroh <file.cjs> [--events CALL,IF,VAR]\n" +
     "       iroh <file.py> [--lang python] [--scan]\n" +
     "       iroh <file.cpp> [--lang cpp] [--scan]\n" +
     "       iroh <file.iroh> [--lang irohscript] [--analyze]\n" +
@@ -232,9 +336,16 @@ function printUsage() {
     "and posts the result back. It reconnects with backoff when the\n" +
     "server drops, and stops cleanly on SIGINT/SIGTERM.\n" +
     "Events are streamed as JSON lines on stdout, then a result line.\n" +
+    "A traced JavaScript program's console output (log, info, debug, dir, dirxml, table, time, timeEnd, timeLog, count, group, clear) and direct stdout writes go to stderr\n" +
+    "while it runs (the other legs redirect their program stdout already),\n" +
+    "so stdout stays pure JSON lines.\n" +
     "Use --events ALL (default) or a comma list of categories, e.g. CALL.\n" +
     ".mjs files (or --module) run as ES modules through Iroh.traceModule();\n" +
-    "everything else runs as a script through Iroh.traceAsync().\n" +
+    ".cjs files (or --cjs, for a CommonJS .js file) run as CommonJS\n" +
+    "through Iroh.traceAsync() with the five CommonJS bindings provided\n" +
+    "(exports, require, module, __filename, __dirname — require anchored\n" +
+    "at the file itself) and module.exports as the result; everything\n" +
+    "else runs as a script through Iroh.traceAsync().\n" +
     "--analyze appends an analysis line after the result line.\n" +
     "--scan appends ONE scan line { vectors, findings, scores, summary }\n" +
     "instead of the event flood; --include-events embeds the raw events\n" +
@@ -653,6 +764,7 @@ async function main() {
   let eventsArg = "ALL";
   let wantResult = true;
   let moduleFlag = false;
+  let cjsFlag = false;
   let analyzeFlag = false;
   let scanFlag = false;
   let includeEventsFlag = false;
@@ -683,6 +795,8 @@ async function main() {
       wantResult = false;
     } else if (arg === "--module") {
       moduleFlag = true;
+    } else if (arg === "--cjs") {
+      cjsFlag = true;
     } else if (arg === "--analyze") {
       analyzeFlag = true;
     } else if (arg === "--scan") {
@@ -775,11 +889,57 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  if (cjsFlag && language !== "javascript") {
+    process.stderr.write("--cjs is JavaScript-only\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  // A file is CommonJS or an ES module, not both; and the directed
+  // and synthesized drivers have no CommonJS routing of their own, so
+  // --cjs with them (or with --translate, which never traces) is a
+  // usage error rather than a silently ignored flag.
+  if (cjsFlag && moduleFlag) {
+    process.stderr.write("--cjs cannot be combined with --module (a file is CommonJS or an ES module, not both)\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && directMode !== null) {
+    process.stderr.write("--cjs is not supported with --direct\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && synthesizeFlag) {
+    process.stderr.write("--cjs is not supported with --synthesize\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  if (cjsFlag && translateTo !== null) {
+    process.stderr.write("--cjs cannot be combined with --translate (translation never traces)\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
   // Mode combinations are validated before any file is read, so a bad
   // combination is a usage error (exit 2) even when the file is
   // missing too — a missing file must never mask it.
   if (translateTo !== null && (liveFlag || scanFlag || analyzeFlag || directMode !== null)) {
     process.stderr.write("--translate cannot be combined with --live, --scan, --analyze or --direct (those consume a trace the translate mode never runs)\n");
+    printUsage();
+    process.exitCode = 2;
+    return;
+  }
+  // --direct and --synthesize are two different drivers of the run;
+  // validate the conflict here with the other flag conflicts, before
+  // any file is read. It used to be checked only inside the
+  // --synthesize branch, which the --direct branch (which returns
+  // first) never reached — so the combination silently ran as a
+  // plain --direct run and dropped --synthesize.
+  if (directMode !== null && synthesizeFlag) {
+    process.stderr.write("--synthesize cannot be combined with --direct\n");
     printUsage();
     process.exitCode = 2;
     return;
@@ -948,6 +1108,7 @@ async function main() {
     try {
       let directOptions = {
         source: code,
+        filename: file || undefined,
         onEvent: (line) => {
           collected.push(line);
           printEventLine(line, language);
@@ -969,11 +1130,12 @@ async function main() {
           printLiveFindings(fired);
         };
       }
-      if (isModule) {
-        out = await Iroh.directModule(code, guard, directOptions);
-      } else {
-        out = await Iroh.directAsync(code, guard, directOptions);
-      }
+      out = await withProgramOutputOnStderr(async () => {
+        if (isModule) {
+          return await Iroh.directModule(code, guard, directOptions);
+        }
+        return await Iroh.directAsync(code, guard, directOptions);
+      });
     } catch (e) {
       if (e && Array.isArray(e.events)) collected = e.events;
       printLine(errorLine(e));
@@ -1029,12 +1191,6 @@ async function main() {
       process.exitCode = 2;
       return;
     }
-    if (directMode !== null) {
-      process.stderr.write("--synthesize cannot be combined with --direct\n");
-      printUsage();
-      process.exitCode = 2;
-      return;
-    }
     if (eventsArg.toUpperCase() !== "ALL") {
       process.stderr.write("--synthesize needs all event categories; do not combine with --events\n");
       printUsage();
@@ -1074,7 +1230,7 @@ async function main() {
     }
     let synthOut;
     try {
-      synthOut = Iroh.synthesize(code, {
+      synthOut = await withProgramOutputOnStderr(() => Iroh.synthesize(code, {
         entry: entryArg,
         seeds: seeds,
         maxRuns: maxRuns,
@@ -1101,7 +1257,7 @@ async function main() {
             printLine(Object.assign({ type: "live-finding" }, ev.finding));
           }
         },
-      });
+      }));
     } catch (e) {
       printLine(errorLine(e));
       process.exitCode = 1;
@@ -1124,11 +1280,30 @@ async function main() {
     // Modules: an explicit --module, or a .mjs file. Scripts (including
     // top-level await) go through traceAsync(); modules through
     // traceModule(), with the file as the base for relative imports.
+    // CommonJS: an explicit --cjs, or a .cjs file — a script through
+    // traceAsync() with options.commonjs, the file as the require
+    // anchor; the result is the program's module.exports.
     let isModule = moduleFlag || (file !== null && file.endsWith(".mjs"));
+    let isCjs = cjsFlag || (file !== null && file.endsWith(".cjs"));
     let out;
     try {
-      if (isModule) {
-        out = await Iroh.traceModule(code, {
+      out = await withProgramOutputOnStderr(async () => {
+        if (isModule) {
+          return await Iroh.traceModule(code, {
+            events: eventsArg,
+            maxEvents: maxEvents,
+            onEvent: (line) => {
+              collected.push(line);
+              if (liveFlag) {
+                printLiveFindings(liveAnalyzer.feed(line));
+              } else if (!scanFlag) {
+                printEventLine(line, language);
+              }
+            },
+            filename: file || undefined,
+          });
+        }
+        let scriptOptions = {
           events: eventsArg,
           maxEvents: maxEvents,
           onEvent: (line) => {
@@ -1139,22 +1314,13 @@ async function main() {
               printEventLine(line, language);
             }
           },
-          filename: file || undefined,
-        });
-      } else {
-        out = await Iroh.traceAsync(code, {
-          events: eventsArg,
-          maxEvents: maxEvents,
-          onEvent: (line) => {
-            collected.push(line);
-            if (liveFlag) {
-              printLiveFindings(liveAnalyzer.feed(line));
-            } else if (!scanFlag) {
-              printEventLine(line, language);
-            }
-          },
-        });
-      }
+        };
+        if (isCjs) {
+          scriptOptions.commonjs = true;
+          scriptOptions.filename = file || undefined;
+        }
+        return await Iroh.traceAsync(code, scriptOptions);
+      });
       result = Iroh.safeValue(out.result, 4, new Set());
     } catch (e) {
       traceError = errorLine(e);
@@ -1173,20 +1339,26 @@ async function main() {
       let secondError = null;
       try {
         let second;
-        if (isModule) {
-          second = await Iroh.traceModule(code, {
+        second = await withProgramOutputOnStderr(async () => {
+          if (isModule) {
+            return await Iroh.traceModule(code, {
+              events: eventsArg,
+              maxEvents: maxEvents,
+              onEvent: (line) => { secondEvents.push(line); },
+              filename: file || undefined,
+            });
+          }
+          let secondOptions = {
             events: eventsArg,
             maxEvents: maxEvents,
             onEvent: (line) => { secondEvents.push(line); },
-            filename: file || undefined,
-          });
-        } else {
-          second = await Iroh.traceAsync(code, {
-            events: eventsArg,
-            maxEvents: maxEvents,
-            onEvent: (line) => { secondEvents.push(line); },
-          });
-        }
+          };
+          if (isCjs) {
+            secondOptions.commonjs = true;
+            secondOptions.filename = file || undefined;
+          }
+          return await Iroh.traceAsync(code, secondOptions);
+        });
         secondResult = Iroh.safeValue(second.result, 4, new Set());
       } catch (e2) {
         secondError = e2;

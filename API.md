@@ -55,7 +55,16 @@ the program's completion value, live (not serialized). Options: `events`
 (`"ALL"` by default, an array of category names, or a comma string),
 `onEvent(event)` (called for every event as it fires), and `stageOptions`
 (passed to the Stage: `ecmaVersion`, `allowHashBang`, `sourceType`,
-`allowAwaitOutsideFunction`). A parse error throws before running; a
+`allowAwaitOutsideFunction`). One more option, `commonjs` (Node only),
+runs the program as CommonJS: the runner provides the five CommonJS
+bindings (`exports`, `require`, `module`, `__filename`, `__dirname`),
+with `require` anchored at the `filename` option — which is therefore
+required — and the result is the program's `module.exports` instead of
+its completion value. It is opt-in only: without it, scripts run with
+no CommonJS bindings, exactly as before. (In the ESM and browser
+bundles the synchronous `trace()` has no require to anchor with and
+says so; `traceAsync()` loads one and works in every Node bundle.)
+A parse error throws before running; a
 runtime error throws with the events that fired before it attached as
 `error.events`. Module code (`import`/`export`, `import.meta`) and
 top-level `await` are rejected with a pointer at `traceModule()` /
@@ -349,8 +358,138 @@ arithmetic, loops, conditionals, arrays (Python lists / C++ vectors),
 strings, console output (`console.log` / `print` / `std::cout`).
 JavaScript functions become BASIC GOSUB subroutines; IrohScript
 `ACTION`/`INTENT` become `__iroh_action`/`__iroh_intent` recorders;
-recursive functions to BASIC, GOTO to JavaScript, and IrohScript LOOP
-to JavaScript are unsupported (no form exists). No classes, no
+recursive functions to BASIC are still unsupported, and the legacy bare
+IrohScript LOOP does not lower (no
+exit rule). Since Amendment A2 (2026-11-21) the conditional LOOP
+lowers both ways: IrohScript `LOOP <Bool>` becomes a JavaScript
+`while`, and a JavaScript `while` becomes IrohScript `LOOP <Bool> ...
+END LOOP`, with the round trip run in the tests. Since Amendment A5
+(2026-11-22) a JavaScript do-while lowers through a minted Bool flag
+(`LET __do_while_flag_N : Bool = TRUE`, `LOOP <flag>`, the body,
+`<flag> = <test>`, `END LOOP`; to BASIC: `LET <flag> = -1`, `WHILE
+<flag>`, the body, `LET <flag> = <test>`, `WEND`) — the body runs
+once before the first test either way, and the test runs exactly
+once per pass, so runs match the JavaScript one for one. Since Amendment A3
+(2026-11-21) a JavaScript for-loop desugars into IrohScript instead
+of stubbing: the init statement (LET with its inferred type, or an
+assignment), `LOOP <test>` (True when the loop has no test), the
+body, the update statement, `END LOOP` — the JavaScript definition
+of the construct, so the init-once/test-before-body/update-after-body
+ordering is exact, and every piece keeps its own stub rules (the
+loop variable stays in scope after the loop, the same flat-scope
+simplification the BASIC leg makes). Since Amendment A4
+(2026-11-21) a JavaScript `while` also lowers into BASIC as
+`WHILE ... WEND` — the bootstrap interpreter's own test-first
+construct (1.1.1 M5) — and BASIC `WHILE ... WEND` lowers into
+JavaScript as `while`, both round-trip tested. One case stays a
+loud stub: a call inside the condition, which unlike FOR bounds
+cannot be hoisted to a GOSUB before the loop, because the WHILE
+line is re-tested every pass. Since Amendment A6 (2026-11-22) a
+JavaScript for-of lowers instead of stubbing: to BASIC, an array
+iterable rides DIM + FOR/NEXT — an inline literal is hoisted once
+through the declaration machinery into a minted `__for_of_arr_N`
+(a translate-time-fact walk: the bootstrap has no LEN at runtime, so
+a variable only qualifies while it is known to hold its original
+array literal; a reassignment retires the fact and stubs loudly),
+and the minted `__for_of_idx_N` walks `0..n-1` re-assigning the loop
+variable from the array each pass; a string literal unrolls one pass
+per character (printable ASCII only, loud stub beyond). To
+IrohScript, literals unroll one pass per item (first pass declares,
+later passes re-assign — the flat-scope re-binding; the language has
+no array type, so a runtime iterable is a loud stub). for-in stays
+a loud stub on every leg by design: no v1 target has an object
+surface. The same amendment fixed a silent divergence on the C++
+leg: a string literal in `for (auto c : ...)` decays to a char
+array and the walk included the NUL terminator; it is now wrapped
+in `std::string(...)`, with a compiled-and-run test that would
+catch the stray byte. Since Amendment A7 (2026-11-22) a BASIC
+program containing a GOTO lowers its mainline through the
+program-counter dispatch machine: `__pc` walks the flat line
+slots exactly the way the interpreter does (`__pcw: while (true)
+switch (__pc)`, one case per basic block, a case start at every
+valid GOTO target's line slot, a GOTO a jump of `__pc`, `var`
+hoisted declarations because a case can be re-entered). Backward
+jumps, the `IF ... THEN GOTO` shortcut, a GOTO out of a FOR/WHILE
+body, and a re-entered loop header all match the interpreter's
+execution (test-first parity). Loud stubs by design: a GOTO into
+a loop body (the body lowers to structured JavaScript; entering
+without the loop header is not representable), a GOTO into a
+GOSUB subroutine (subroutines lower to functions), a GOTO inside
+a subroutine, and a GOTO to an undefined line. Since Amendment A8
+(2026-11-22) a variable declared inside a GOSUB subroutine body is
+program-wide, matching the interpreter's single vars dict: the
+lowering hoists it to a program-level `var` initialized like an
+untouched BASIC read (0, or `""` for string names) and the
+declaration site becomes a bare assignment, so the subroutine, the
+mainline, and the dispatch machine share one binding (a `report.notes`
+entry names the hoist). Since Amendment A9 (2026-11-22) a read of an
+unwritten variable lowers to its BASIC default the same way: a
+not-yet-declared name in an expression hoists to a program-level
+`var` initialized 0 (or `""` for string names) instead of a
+reference to a binding that does not exist, a self-referential
+first `LET A = A + 1` or `FOR I = I TO N` hoists rather than
+TDZ-crashing or running zero passes, each hoisted read carries a
+per-name `report.notes` entry, and a numeric read never matches a
+string name (the check walks the expression tuples exactly, X
+versus X$. Since Amendment A10 (2026-11-22) the Python leg keeps
+VALUE parity for the two silent-divergence classes the adversarial
+battery caught: a `&&` / `||` prints its operand value (Python's
+and/or already preserve it, so a homogeneous non-bool pair is no
+longer forced through a "true"/"false" ternary; homogeneous real
+booleans and comparisons still print true/false exactly as
+before, and mixed or unknown operands coerce with str() as JS
+String()'s closest neighbour), and a division rides the
+value-level `__iroh_jsdiv` helper (the `__iroh_jsmod` doctrine:
+Python's "/" always yields a float, so an even quotient printed
+"3.0" where JS prints "3" and the float-ness leaked into later
+products; now an integral quotient within the safe-integer range
+comes back int, prints bare, stays int-exact downstream, and the
+emitted call is typed double so string boundaries format through
+`__iroh_jsnum`; beyond the safe range a float formats the way JS
+String(v) does, so `1e22 / 10` prints "1e+21"). Division by zero
+no longer raises: the helper manufactures the JavaScript result
+(+-Infinity by the dividend's sign, NaN for a zero or NaN
+dividend) from an overflow, in back-translatable tokens only —
+the same closure the "%" helper (__iroh_jsmod) received for its
+zero divisor, so neither operator raises Python's
+ZeroDivisionError where JavaScript produces a value. (A float
+-0.0 divisor arriving via a variable keeps the dividend's
+un-flipped sign: Python has no back-translatable way to observe
+the sign of a zero.) Since Amendment A11 (2026-11-22) a FOR whose variable is
+first declared inside another loop's body (or a WHILE body) hoists
+that variable the same flat way: basic.py's single vars dict lets a
+later line read both loop variables after the loops, so `PRINT I; J`
+lowers against one program-level binding (init 0, the BASIC way)
+and prints "43" like the interpreter, where the old block-scoped
+`let` inside the outer body crashed with a ReferenceError and a
+nested self-referential bound `FOR J = J TO 2` re-read undefined each
+outer pass instead of the flat value. Each such hoist carries a
+per-name `report.notes` entry; subroutine programs (A8) and GOTO
+dispatch machines already lower every FOR variable to one shared
+binding and are unchanged by this amendment. Since Amendment A12
+(same day) that flat-scope doctrine covers every declaration
+first made inside a loop or IF body: LET, DIM and INPUT hoist to
+a program-level var (init 0, or `""` for string names) with a
+once-per-program `report.notes` entry and the site lowers to a
+bare assignment, because a block-scoped `let` inside the body
+crashed any later mainline read with a ReferenceError while the
+flat vars dict printed the value. The GOTO dispatch machine is
+exempt (its hoistDecl already places every main-flow name) and
+FOR variables keep their A11 treatment. Programs without a
+declaration inside a nested block keep their emitted code and
+report byte for byte. And since Amendment A13 (same day) printed
+values match the interpreter's pending-line semantics: a
+comparison, AND, OR or NOT result in value position emits as a
+parenthesized ternary to 1/0 (format_value prints True as "1"),
+the ',' separator between PRINT values appends one space, a
+trailing ';' or ',' holds the line open until the next
+line-ending PRINT, a prompted INPUT, or the end of the run (an
+`if (__basic_tail)` flush woven into the recorded exit sites,
+which shift with the GOTO machine's spliced declarations), and
+a folded +/- item in a glued PRINT is parenthesized so
+`PRINT "a"; 1 + 2` prints "a3". Conditions in IF and WHILE keep
+their raw boolean shape, and programs without these shapes keep
+their emitted code and report byte for byte. No classes, no
 closures-as-objects, no async. The Python leg accepts `for (i = A; ...)`
 with `i` declared earlier, not just `for (let i = A; ...)` — the BASIC
 leg emits the first form so the loop variable stays visible after the
@@ -384,17 +523,21 @@ success. The other legs record `attempted: false` with a reason
 `options.verify: false` to opt out (the block then records
 `attempted: false`, reason `verify disabled by option`). A program
 error in the emitted code surfaces as `ran: false` with the
-interpreter's stderr — for example a JavaScript `%` on a negative
-number translates to Python `%`, which raises `ZeroDivisionError`
-on `10 % 0` where JavaScript returns `NaN`: a real semantic gap
-between the languages, surfaced by the verify block, not hidden.
+interpreter's stderr — for example `let x = 1; x();` translates
+cleanly but the emitted Python raises `TypeError: 'int' object is
+not callable`, a genuine runtime failure in both languages,
+surfaced by the verify block, not hidden.
 
 ``compileIrohscript(source, options)``: The IrohScript compiler
 backend (1.0.1 rework, part 3). Compiles IrohScript source to a
 JavaScript module string — clean, runnable ES2015, or a clear error
 naming the construct it cannot compile. Unlike `translate()`, there
-is no report and no stub: LOOP (no exit rule), ACTION, INTENT, the
-legacy Conditional form, and IMPORT all throw. Structs become factory
+is no report and no stub: the legacy bare LOOP (no exit rule; the
+thrown error points at the conditional form), ACTION, INTENT, the
+legacy Conditional form, and IMPORT all throw. The conditional LOOP
+<Bool-expr> (Amendment A1) lowers to a JavaScript `while` since
+Amendment A2 (2026-11-21), keeping the test-first semantics. Structs
+become factory
 functions (`export function Features() { return { calls: 0, ... }; }`),
 enums become string-valued objects, top-level functions are exported.
 Division/modulo are Python-style, the bootstrap's semantics: DIV
@@ -473,6 +616,12 @@ the generated text form of this file). Flags take a value with
 - `--no-result` — skip the result line.
 - `--module` — trace as an ES module (JavaScript only;
   `.mjs` files imply it).
+- `--cjs` — trace as CommonJS (JavaScript only; `.cjs` files
+  imply it). For a CommonJS `.js` file: the five CommonJS
+  bindings are provided, anchored at the file, and the result
+  line is its `module.exports`. Not supported with `--direct`
+  or `--synthesize`, and not combinable with `--module` or
+  `--translate`.
 - `--analyze` — append an analysis line after the result line.
 - `--scan` — print ONE scan line
   `{ vectors, findings, scores, summary }` instead of the event
@@ -516,7 +665,7 @@ the generated text form of this file). Flags take a value with
   versions, the dist hash, and the capabilities. Does not run
   the suite itself — run `npm test` first.
 - `--version` — one line: version, dist hash, embedded runtime
-  (`iroh 1.1.1 (engine dist iroh-node.js 5fadb433f801, runtime
+  (`iroh 1.1.1 (engine dist iroh-node.js a588fe244fcb, runtime
   node v18.5.0)` inside a packaged binary).
 - `serve [--port 8471] [--host 0.0.0.0] [--token T]
   [--timeout-ms 120000] [--local-legs javascript,...]` — start
@@ -945,10 +1094,14 @@ every flag in `iroh --help` appears in it.
 
 - Engine: IrohRedux 1.1.1 (patched in place, 20 Nov 2026). No
   1.1.2. No version bump. `dist/iroh-node.js` SHA-256:
-  `5fadb433f801367b965513a5d0d86fb612285404d4ec506eca76b418d7046ea5`.
+  `a588fe244fcb4f04e99649f1108d45e00b612ea72d59f76eadb9201bb25d1c50`.
 - Ask for JSON. Never parse console prose; it is for humans and
   will change. Event streams are JSON lines, one object per line,
-  with the `language` field always set.
+  with the `language` field always set. A CLI trace's stdout is
+  exactly those JSON lines on every leg: the traced program's own
+  prints (`console.log` / `print` / `std::cout`) are rerouted to
+  stderr while it runs, so one JSON parse per line never trips on
+  program output.
 - Event line:
   `{"type":"event","event":"FUNCTION_CALL","category":"CALL",
   "trigger":"before","language":"javascript","hash":11,"indent":1,"name":"factorial",

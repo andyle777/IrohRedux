@@ -85,6 +85,7 @@ import { liveAnalyzer } from "./live";
 import { evalBinaryExpression } from "./eval";
 import { INSTR, OP } from "./labels";
 import { runInternals } from "./setup";
+import { withProgramOutputOnStderrAsync } from "./utils";
 
 // The sentinel thrown to stop a run. It is one object, compared by
 // identity — a program that throws its own value can never be mistaken
@@ -297,6 +298,7 @@ function directInternal(iroh, code, director, options, mode) {
   let onEvent = options.onEvent;
   let onDirective = options.onDirective;
   let pending = []; // issued set/skip entries not yet applied
+  let memberBlocked = new Map(); // entry -> why a reached member set point could not take the write
   let log = []; // the audit log: every directive, with its outcome
   let stopped = false;
   let stopReason = null;
@@ -428,11 +430,20 @@ function directInternal(iroh, code, director, options, mode) {
             propName === parts[1] &&
             raw.property === parts[1] &&
             raw.object !== null &&
-            typeof raw.object === "object"
+            (typeof raw.object === "object" || typeof raw.object === "function")
           ) {
+            // Functions hold properties like any other object —
+            // `fn.prop = v` is ordinary JS — so a function-valued
+            // object takes the write too. (This gate used to accept
+            // only typeof "object", so a set on a function's
+            // property silently never applied.)
             try {
               raw.object[raw.property] = d.value;
             } catch (e) {
+              memberBlocked.set(
+                entry,
+                "Member assignment point for '" + d.name + "' was reached, but the object rejected the overwrite (a frozen object or a non-writable property)."
+              );
               return false;
             }
             line.result = iroh.safeValue(d.value, 3, new Set());
@@ -444,6 +455,22 @@ function directInternal(iroh, code, director, options, mode) {
               (node.operator === "=" ? "" : " (compound " + node.operator + " — the overwrite replaces the computed result)") +
               "; a setter property would run twice.";
             return true;
+          }
+          if (
+            propName === parts[1] &&
+            raw.property === parts[1] &&
+            raw.object !== null &&
+            raw.object !== void 0
+          ) {
+            // The point was reached and the name matched, but the
+            // object is a primitive: a property write on it cannot
+            // stick. Remember why — if the entry never applies, its
+            // note says this instead of claiming no point was
+            // reached.
+            memberBlocked.set(
+              entry,
+              "Member assignment point for '" + d.name + "' was reached, but the object is a " + typeof raw.object + ", which cannot hold a property — the directive could not be applied there."
+            );
           }
         }
       }
@@ -630,6 +657,7 @@ function directInternal(iroh, code, director, options, mode) {
   function finishSuccess(result) {
     for (let ii = 0; ii < pending.length; ++ii) {
       pending[ii].note =
+        memberBlocked.get(pending[ii]) ||
         "Never applied: no matching interception point was reached before the run ended.";
     }
     if (stopPending && stopEntry !== null) {
@@ -712,8 +740,18 @@ function directInternal(iroh, code, director, options, mode) {
       // The module runs through the temp-file import; its result is
       // the namespace (like traceModule()), and a directed stop thrown
       // from a listener rejects the import with the sentinel, which
-      // finishError turns into the stopped record.
-      return runInternals.importTracedModule(iroh, run, options).then(
+      // finishError turns into the stopped record. The import goes
+      // through withProgramOutputOnStderrAsync, like traceModule():
+      // a module is a real .mjs file with full Node access, so
+      // without the guard its prints (console, process.stdout.write,
+      // fs.writeSync(1, …) through its own node:fs import) land on
+      // the library caller's stdout raw. The guard is held until the
+      // import settles, so the module's whole execution window —
+      // top-level await included — is covered; the .then handlers
+      // below are library code and run after the guard releases.
+      return withProgramOutputOnStderrAsync(function() {
+        return runInternals.importTracedModule(iroh, run, options);
+      }).then(
         function(out) { return finishSuccess(out.result); },
         finishError
       );
@@ -757,7 +795,10 @@ export function directAsync(code, director, options) {
 // Options.filename bases relative imports, as in traceModule(). A
 // parse error rejects before running; a runtime error rejects with the
 // events that fired before it attached as error.events and the
-// direction record so far as error.direct. Requires Node.js.
+// direction record so far as error.direct. The module's own prints
+// go to stderr for the duration of the run, exactly as in
+// traceModule() — the import runs under the stdout guard.
+// Requires Node.js.
 export function directModule(code, director, options) {
   let out;
   try {

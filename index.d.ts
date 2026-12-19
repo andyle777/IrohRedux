@@ -85,6 +85,23 @@ export interface TraceOptions {
   onEvent?: (event: TraceEvent) => void;
   /** Parser options passed to the Stage (ecmaVersion, allowHashBang). */
   stageOptions?: StageOptions;
+  /**
+   * Run the program as CommonJS (Node only, trace()/traceAsync()):
+   * the runner provides the five CommonJS bindings — exports,
+   * require, module, __filename, __dirname — with require anchored
+   * at `filename`, and the result is the program's module.exports
+   * instead of its completion value. Requires `filename`. Opt-in
+   * only: without it, scripts run with no CommonJS bindings, exactly
+   * as before.
+   */
+  commonjs?: boolean;
+  /**
+   * The traced file's real path. Required when `commonjs` is set
+   * (relative require() calls resolve against its directory);
+   * traceModule() also uses it as the base path relative imports
+   * resolve against.
+   */
+  filename?: string;
 }
 
 export interface TraceModuleOptions extends TraceOptions {
