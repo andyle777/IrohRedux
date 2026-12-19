@@ -10,10 +10,11 @@
 // manifest lists every file's SHA-256 plus the engine dist SHA, so a
 // consumer can verify the bundle.
 //
-// The patched 1.0.1 engine has no IrohScript sources, reachable
-// categories, or Stage.release. It does include the translate verify
-// block. The version-specific memory note documents those facts.
-// py/ is the Python tracer client only.
+// As shipped in Nov 2026 the 1.0.1 engine had no IrohScript
+// sources, reachable categories, or Stage.release; the Dec 2026
+// backport brought all three to this line, and it includes the
+// translate verify block. The version-specific memory note
+// documents those facts. py/ is the Python tracer client only.
 //
 // Sample programs (fixed, so the bundle is reproducible):
 //   sample-scan.json  — library Iroh.scanTrace() on the 150-loop
@@ -190,8 +191,8 @@ function main() {
     if (doc.summary.events !== 763) {
       throw new Error("sample scan has " + doc.summary.events + " events, expected 763");
     }
-    if (doc.scores.coverage.total !== 30 || doc.scores.coverage.reachable !== undefined) {
-      throw new Error("sample scan coverage is not the 1.0.1 fired/30 shape (no reachable field)");
+    if (doc.scores.coverage.total !== 30 || doc.scores.coverage.reachable !== 30) {
+      throw new Error("sample scan coverage is not the JavaScript shape (total 30, reachable 30)");
     }
     fs.mkdirSync(path.join(out, "json"), { recursive: true });
     fs.writeFileSync(path.join(out, "json", "sample-scan.json"), scanText);

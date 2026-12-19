@@ -29,7 +29,7 @@ phone (JavaScript legs only — no python3 on Android).
 Check what you are running:
 
 ```sh
-node cli/iroh.js --version   # iroh 1.0.1 (engine dist iroh-node.js 5b9fd66c1bd2, runtime node v24.22.1)
+node cli/iroh.js --version   # iroh 1.0.1 (engine dist iroh-node.js 0148fccdef55, runtime node v24.22.1)
 ```
 
 The Python client installs with `pip install -e python/`; the C++
@@ -180,7 +180,12 @@ trace as one call pair (yields don't re-emit calls), and a program
 importing a sibling module works — the tracer puts the script's
 directory at `sys.path[0]`, as `python3 prog.py` does. The program's
 stdout is redirected to stderr while it runs, so the JSONL stream stays
-clean; the result line is `{"type":"result","value":null}`. Honest
+clean; the result line is `{"type":"result","value":null}`. Every leg
+follows the same rule, the JavaScript one included: the CLI reroutes a
+traced JavaScript program's `console.log` / `console.info` to stderr
+for the duration of the run (the trace runs in-process, so the global
+console is swapped, then restored), so stdout never mixes program
+output with event lines. Honest
 limits: per-assignment events fire for simple Name targets only
 (tuple targets, attributes and subscripts are blind spots, and the
 event carries the post-assignment value, unlike JS compound
@@ -480,7 +485,7 @@ fact here disagrees with a prose paragraph above, this section wins
 - Engine: IrohRedux 1.0.1 (patched in place, 20 Nov 2026). No
   1.1.2. No version bump. The engine is unchanged by the patch.
   `dist/iroh-node.js` SHA-256:
-  `5b9fd66c1bd2cbecfc06a45bcd4e7c3bd003f05084e9cf41fa1cebe994dcc040`.
+  `0148fccdef55472e267eb4be3a3dd7b1c7ef72b7b7998ce6fa54944d8851c647`.
 - Three traced languages: JavaScript, Python, C++. No IrohScript,
   no BASIC, no input synthesiser, no `capabilities`, no `doctor`,
   no `serve`, no `node`, no `--max-events`.
@@ -499,8 +504,9 @@ fact here disagrees with a prose paragraph above, this section wins
   a list of `{code, severity, message, evidence, neuron}`.
   `summary` carries `{events, findings, warnings, language,
   infos, neuron {label, score}, maxCallDepth, distinctRegions,
-  findingsTruncated}`. There is NO `unclosedFrames` field in
-  1.0.1 — do not look for it.
+  findingsTruncated, unclosedFrames}`. (`unclosedFrames` came to
+  this line with the Dec 2026 backport; the Nov 2026 shipment did
+  not have it.)
 - `--translate` result (one line):
   `{type:"translation", from, to, code, report}`. `report`
   carries `{ok, from, to, staticOnly, clean, assumptions,
@@ -511,21 +517,22 @@ fact here disagrees with a prose paragraph above, this section wins
   trip, then `live-summary` (batch-equal findings, scores,
   vectors). `--direct` lines: `directive` as the guard acts, then
   `direct-summary` (findings, directive audit log, analysis).
-- Coverage is fired / 30 for every language in 1.0.1 — the
-  JavaScript category model, applied to all tracers. There is no
-  `reachable` field. A C++ trace at 2 of 30 is complete at
-  function level, not 28 short; a Python trace fires ASSIGN,
+- Coverage denominators are per-tracer reachable sets on this
+  line since the Dec 2026 backport (JavaScript 30, Python 6,
+  C++ 2, IrohScript/BASIC 5); `scores.coverage` carries a
+  `reachable` field. A C++ trace at 2 of 2 reachable is complete
+  at function level, not 28 short; a Python trace fires ASSIGN,
   CATCH, CALL, FUNCTION, IF, LOOP.
 - Findings cap: findings are capped at 200.
   `summary.findingsTruncated` is the dropped count. If
   `findingsTruncated > 0`, the finding list is a prefix, not the
   whole set — say so when you report it. Any score derived from
   the list is a score over a prefix.
-- Memory model: a finished trace does NOT release its Stage in
-  1.0.1 — the Stage stays registered in `Iroh.stages` and its
-  listeners keep the trace alive. There is no `Stage.release`
-  and no `releaseTraceRun` in this generation. Full model:
-  `docs/memory.md` in the repo, `txt/memory.md` in the AI bundle.
+- Memory model: a finished trace releases its Stage on this
+  line since the Dec 2026 backport (`Stage.release` /
+  `releaseTraceRun`); as shipped in Nov 2026 it stayed
+  registered in `Iroh.stages`. Full model: `docs/memory.md` in
+  the repo, `txt/memory.md` in the AI bundle.
 - Works offline — no network required. No artifact phones home,
   checks for updates, or downloads at first run.
 - Full machine-readable reference: `API.md` (FOR AI section) and

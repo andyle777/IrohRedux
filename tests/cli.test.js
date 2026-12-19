@@ -159,6 +159,30 @@ test("CLI --direct runs top-level await from stdin", () => {
   assert.equal(result.value, 4950);
 });
 
+test("CLI --direct on a module file resolves its relative imports", () => {
+  // directOptions used to carry no filename, so a directed module's
+  // relative imports resolved against the tracer's temp directory
+  // and failed with "Cannot find module".
+  let fs = require("node:fs");
+  let os = require("node:os");
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-cli-direct-imports-"));
+  fs.writeFileSync(path.join(dir, "helper.mjs"), "export function answer() { return 42; }\n");
+  fs.writeFileSync(
+    path.join(dir, "main.mjs"),
+    "import { answer } from \"./helper.mjs\";\nexport const x = answer();\n"
+  );
+  try {
+    let proc = spawnSync(process.execPath, [CLI, path.join(dir, "main.mjs"), "--direct"], { encoding: "utf8" });
+    assert.equal(proc.status, 0, proc.stdout + proc.stderr);
+    let lines = proc.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    let result = lines.find((l) => l.type === "result");
+    assert.ok(result, "a result line closed the module run");
+    assert.deepEqual(result.value, { x: 42 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CLI --direct runs a .mjs module file", () => {
   let fs = require("node:fs");
   let os = require("node:os");
@@ -189,4 +213,69 @@ test("CLI --version prints version, dist SHA and runtime, exit 0", () => {
   let fs = require("node:fs");
   let distSha = crypto.createHash("sha256").update(fs.readFileSync(path.join(__dirname, "..", "dist", "iroh-node.js"))).digest("hex").slice(0, 12);
   assert.equal(proc.stdout.trim(), "iroh " + pkg.version + " (engine dist iroh-node.js " + distSha + ", runtime node " + process.version + ")");
+});
+
+// Minor fix (2026-11-22): the python / irohscript / basic legs
+// already redirect the traced program's own stdout to stderr while
+// it runs, so stdout stays a clean JSONL stream. The JavaScript leg
+// runs in-process, so a traced console.log used to write to real
+// stdout, mixing program output into the event lines and breaking
+// the lines-are-JSON contract. The CLI now reroutes a traced
+// program's console.log / console.info to stderr for the duration
+// of the run; every stdout line must stay parseable JSON.
+test("CLI keeps stdout pure JSONL and reroutes a traced program's console.log to stderr", () => {
+  let proc = spawnSync(process.execPath, [CLI], {
+    input: 'console.log("MARK_LOG");\nconsole.info("MARK_INFO");\n23 + 19\n',
+    encoding: "utf8",
+  });
+  assert.equal(proc.status, 0);
+  // Every stdout line must parse: the program's own prints may not
+  // leak into the stream (they would fail this parse).
+  let lines = proc.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(lines.length > 1, "expected event lines plus a result line");
+  let result = lines[lines.length - 1];
+  assert.equal(result.type, "result");
+  assert.equal(result.value, 42);
+  assert.ok(proc.stderr.includes("MARK_LOG"), "console.log output goes to stderr");
+  assert.ok(proc.stderr.includes("MARK_INFO"), "console.info output goes to stderr");
+});
+
+test("CLI --max-events stops a runaway with an error line and the partial events", () => {
+  let { proc, lines } = runCli("let i = 0; while (true) { i++; } i;", ["--max-events", "100"]);
+  assert.notEqual(proc.status, 0);
+  let err = lines.find((l) => l.type === "error");
+  assert.ok(err, "an error line is printed");
+  assert.match(err.message, /maxEvents \(100\)/);
+  // Exactly maxEvents stream: the event that trips the cap is recorded
+  // in the error's events but never reaches onEvent, so it is not
+  // printed. (The API test checks the recorded count instead.)
+  let events = lines.filter((l) => l.type === "event");
+  assert.equal(events.length, 100);
+});
+
+test("CLI --max-events with a bad value is a usage error", () => {
+  let { proc } = runCli("let x = 1; x;", ["--max-events", "zero"]);
+  assert.equal(proc.status, 2);
+});
+
+test("CLI --verify passes when two traces agree", () => {
+  let { proc, lines } = runCli(
+    "let s = 0; for (let i = 0; i < 150; i++) s += i; s;",
+    ["--verify"]
+  );
+  assert.equal(proc.status, 0);
+  let verify = lines.find((l) => l.type === "verify");
+  assert.ok(verify, "a verify line is printed");
+  assert.equal(verify.ok, true);
+  assert.ok(verify.events > 0);
+});
+
+test("CLI --verify with a non-JavaScript language is a usage error", () => {
+  let { proc } = runCli("x = 1\n", ["--lang", "python", "--verify"]);
+  assert.equal(proc.status, 2);
+});
+
+test("CLI --verify with --direct is a usage error", () => {
+  let { proc } = runCli("let x = 1; x;", ["--direct", "--verify"]);
+  assert.equal(proc.status, 2);
 });

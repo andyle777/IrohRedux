@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-359%20passing-brightgreen.svg?style=flat-square" alt="359 tests passing" />
+  <img src="https://img.shields.io/badge/tests-994%20passing-brightgreen.svg?style=flat-square" alt="994 tests passing" />
 </p>
 
 <p align="center">
@@ -60,7 +60,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 359 tests: 325 Node + 25 Python + 9 C++
+npm test            # 994 tests: 700 Node + 33 Python + 252 IrohScript + 9 C++
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -163,21 +163,36 @@ Honest limits, in one place.
   `verify` block (Fix Spec 3.7): the emitted Python is executed
   under python3 and the result recorded (`ran: null` is not
   `ran: true`; `stderr` verbatim when it does not run).
-- **Scores:** every coverage number is fired out of 30 — the
-  JavaScript category model, applied to every language. A C++
-  trace at 2 of 30 is complete at function level, not 28 short.
-  There is no per-language reachable denominator in 1.0.1 (that
-  came in 1.1.1). See the FOR AI section below.
-- **Trace memory:** a finished trace keeps its Stage registered
-  in this generation (the release step came in 1.1.1). In a
-  long-lived process that holds many traces, memory grows with
-  the events retained — see `docs/memory.md`.
+- **Scores:** coverage denominators are per-language reachable
+  sets (backported from 1.1.1's F4): a C++ trace at 2 of 2
+  reachable is complete at function level, not 28 short. As
+  shipped, 1.0.1 reported fired out of 30 for every language.
+  See the FOR AI section below.
+- **Trace memory:** a finished trace releases its Stage
+  (backported from 1.1.1). As shipped, the Stage stayed
+  registered and a long-lived process grew with the events
+  retained — see `docs/memory.md`.
 
 ## Releases
 
 Newest first. Hashes live on the release page, not in this file.
 
-- **1.0.1 (patched, 20 Nov 2026) — this tree.** Same version,
+- **1.0.1 (backported, Dec 2026) — this tree.** Same version,
+  no version bump. The functional delta of the 1.1.0 and 1.1.1
+  lines was carried back: the IrohScript subsystem (Amendments
+  A1–A13, math-builtin parity, BASIC WHILE/WEND), the C++ port,
+  the Python tracer fixes, the 15 Dec mistranslation campaign,
+  the self-scan rounds, the 16 Dec translator sweep + CommonJS
+  tracing, the server/node architecture, and the F-series
+  (capabilities, suite summary + `iroh doctor`, dist drift gate,
+  per-tracer coverage denominators). 994 tests (700 Node +
+  33 Python + 252 IrohScript + 9 C++). Not carried: the #32 AI
+  interoperability bridge (excluded by ruling), and the C++
+  tracer still cannot see top-level globals — no fix exists on
+  any line. This line's own native-runner hardening (bounded
+  time and output) is retained.
+- **1.0.1 (patched, 20 Nov 2026) — the previous state of this
+  line.** Same version,
   patched in place: no 1.1.2, no version bump. The APK runs its
   Node runtime from the native library directory (the old build
   could not start on Android 10+: error=13, Permission denied).
@@ -250,17 +265,19 @@ fact here disagrees with a prose paragraph above, this section wins
 
 ## Engine identity
 
-- Engine: IrohRedux 1.0.1 (patched in place, 20 Nov 2026).
-  No 1.1.2. No version bump. The engine is unchanged by the patch.
+- Engine: IrohRedux 1.0.1 (patched in place Nov 2026;
+  backported Dec 2026). No 1.1.2. No version bump. The Nov
+  patch did not change the engine; the Dec backport did (see
+  Releases).
 - `dist/iroh-node.js` SHA-256:
-  `5b9fd66c1bd2cbecfc06a45bcd4e7c3bd003f05084e9cf41fa1cebe994dcc040`
+  `0148fccdef55472e267eb4be3a3dd7b1c7ef72b7b7998ce6fa54944d8851c647`
 - The dist is self-contained: the parser and codegen dependencies
   (acorn, acorn-walk, astring) are bundled in, not `require`d at
   runtime. A fresh source checkout runs the CLI with no npm install,
   so a restricted AI sandbox needs nothing but Node on PATH:
   `node cli/iroh.js program.js --analyze`
 - `iroh --version` prints `iroh 1.0.1 (engine dist iroh-node.js
-  5b9fd66c1bd2, runtime node v18.5.0)` inside a packaged binary
+  0148fccdef55, runtime node v18.5.0)` inside a packaged binary
   (runtime is the embedded Node; on npm it is the local node).
 
 ## Legs and artifacts
@@ -332,8 +349,9 @@ change. Event streams are JSON lines, one object per line, with the
   `{code, severity, message, evidence, neuron}`. `summary` carries
   `{events, findings, warnings, language, infos,
   neuron {label, score}, maxCallDepth, distinctRegions,
-  findingsTruncated}`. There is NO `unclosedFrames` field in
-  1.0.1 (that came in 1.1.1) — do not look for it.
+  findingsTruncated, unclosedFrames}`. (`unclosedFrames` came to
+  this line with the Dec 2026 backport; the Nov 2026 shipment did
+  not have it.)
 - `--translate` result (one line):
   `{type:"translation", from, to, code, report}`. `report` carries
   `{ok, from, to, staticOnly, clean, assumptions, unsupported,
@@ -347,16 +365,17 @@ change. Event streams are JSON lines, one object per line, with the
 
 ## Coverage denominators
 
-Coverage is fired / 30 for every language in 1.0.1 — the
-JavaScript category model, applied to all tracers. There is no
-`reachable` field in 1.0.1 (per-tracer reachable denominators
-came in 1.1.1). A C++ trace at 2 of 30 is complete at function
-level, not 28 short: the tracer can only fire CALL and FUNCTION.
-A Python trace fires ASSIGN, CATCH, CALL, FUNCTION, IF, LOOP.
-Do not read a missing `reachable` as 30 and do not read it as
-zero — the field does not exist in this generation; the
-denominator is always 30 and the honest reading is "of the
-JavaScript model".
+Coverage denominators are per-tracer reachable sets on this
+line since the Dec 2026 backport: `scores.coverage` carries
+`{fired, reachable, total, value}`, where `reachable` is what
+that tracer can fire (30 for JavaScript, 6 for Python, 2 for
+C++, 5 for IrohScript/BASIC) and `total` stays the JavaScript
+model's 30. A C++ trace at 2 of 2 reachable is complete at
+function level, not 28 short: the tracer can only fire CALL and
+FUNCTION. A Python trace fires ASSIGN, CATCH, CALL, FUNCTION,
+IF, LOOP. As shipped in Nov 2026, this line reported fired/30
+for every language and had no `reachable` field; do not read a
+missing `reachable` on an old artifact as 30 or as zero.
 
 ## Findings cap
 
@@ -367,11 +386,12 @@ JavaScript model".
 
 ## Memory model
 
-- A finished trace does NOT release its Stage in 1.0.1: the Stage
-  stays registered in `Iroh.stages` and its listeners keep the
-  trace alive. There is no `Stage.release` and no
-  `releaseTraceRun` in this generation (those came in 1.1.1).
-  In a long-lived process, memory grows with the events retained.
+- A finished trace releases its Stage on this line since the
+  Dec 2026 backport: `Stage.release` / `releaseTraceRun` run at
+  the end of `trace()`, `traceAsync()` and `direct()`, so a
+  long-lived process does not grow with the events retained. As
+  shipped in Nov 2026 the Stage stayed registered in
+  `Iroh.stages` and its listeners kept the trace alive.
 - Full model: `docs/memory.md` in this repo, `txt/memory.md` in
   the AI bundle.
 
@@ -382,9 +402,10 @@ JavaScript model".
 2. `--scan` returns `{vectors, findings, scores, summary}`.
    Findings are capped at 200; when `summary.findingsTruncated`
    > 0 your list is a prefix, say so when you report.
-3. Every coverage number is fired out of 30 in 1.0.1 — the
-   JavaScript model, for every language. A C++ trace at 2 of 30
-   is complete at function level, not 28 short.
+3. Every coverage number is fired out of that tracer's
+   reachable set on this line (JavaScript 30, Python 6, C++ 2,
+   IrohScript/BASIC 5). A C++ trace at 2 of 2 is complete at
+   function level, not 28 short.
 4. Event streams are JSON lines, one object per event, `language`
    field always set.
 5. Translate results carry a `verify` block: the emitted Python

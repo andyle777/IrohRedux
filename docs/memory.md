@@ -12,50 +12,46 @@ constructor does `iroh.stages[stage.key] = stage`) and holds its
 listeners (one list per event category). The generated (patched)
 script reads the Stage through the registry while it evaluates.
 
-## No release: a finished trace keeps its Stage (1.0.1)
+## Release: a finished trace releases its Stage (backported)
 
-There is no `Stage.release` and no `releaseTraceRun` in this
-generation — `grep release src/` finds nothing. A finished Stage
-stays registered in `Iroh.stages` forever, and its listeners (and
-their closures) keep the whole trace alive. The caller owns the
-events array it was handed, but the engine keeps its own copy too,
-through the registered Stage.
+As shipped in Nov 2026, 1.0.1 had no `Stage.release` and no
+`releaseTraceRun`: a finished Stage stayed registered in
+`Iroh.stages` forever, and its listeners (and their closures) kept
+the whole trace alive. The Dec 2026 backport brought the release
+step to this line: `trace()`, `traceAsync()` and `direct()` now
+release their Stage when the run ends (`Stage.prototype.release`,
+`releaseTraceRun`), and `--max-events` caps a runaway trace.
 
-Measured on this box (Node 24.22.1, `--expose-gc`): 200 traces of
-the 150-loop program (763 events each, 152,600 events total) leave
-a ~44,000 KiB residual heap after dropping the caller's references
-and two GC passes. That is roughly 288 bytes per event retained —
-not because the events are large, but because each Stage holds its
-listeners, closures, and patched script as well as its events.
-
-Consequence for a long-lived process: memory grows with every trace
-you run in-process, unbounded. If you run many traces, run each in
-its own process (the CLI does this naturally — one process per
-invocation, memory freed on exit), or restart the process
-periodically. The release step that fixes this (`Stage.release` /
-`releaseTraceRun`) came in 1.1.1; it is not in 1.0.1, and this patch
-does not backport it.
+Measured on this box before the backport (Node 24.22.1,
+`--expose-gc`): 200 traces of the 150-loop program (763 events
+each, 152,600 events total) left a ~44,000 KiB residual heap after
+dropping the caller's references and two GC passes — roughly 288
+bytes per event retained, because each Stage held its listeners,
+closures, and patched script as well as its events. That growth is
+what the release step removes; the suite's memory tests measure a
+dropped 100k-event trace leaving almost no heap behind.
 
 ## Coverage denominators
 
-Coverage is `fired / 30` for every language in 1.0.1 — the
-JavaScript category model, applied to all tracers. `scores.coverage`
-carries `{fired, total, value}` and `value` = fired/30.
-`missingCategories` lists the categories that did not fire.
-There is no `reachable` field in 1.0.1 (per-tracer reachable
-denominators came in 1.1.1), so do not look for it — and do not
-read a missing field as a zero.
+Coverage denominators are per-tracer reachable sets (backported
+from the 1.1.1 line's F4). `scores.coverage` carries `{fired,
+reachable, total, value}`: `reachable` is the number of categories
+that tracer can fire at all (30 for JavaScript), `total` is the
+JavaScript model's 30, and `value` = fired/reachable.
+`missingCategories` lists the reachable categories that did not
+fire. As shipped in Nov 2026 this line reported fired/30 for every
+language; the backport replaced that with the reachable sets below.
 
-| Language | Fired (typical) | What the tracer can see |
+| Language | Reachable | What the tracer can see |
 |---|---|---|
-| javascript | up to 30 | all categories (the full engine) |
+| javascript | 30 | all categories (the full engine) |
 | python | 6 | ASSIGN, CATCH, CALL, FUNCTION, IF, LOOP |
 | cpp | 2 | CALL, FUNCTION (function-level only) |
+| irohscript / basic | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP |
 
-A C++ trace at 2 of 30 is complete at function level, not 28
-short. A Python trace fires the six categories above and no
-others. Source of truth: `src/labels.js` (the category table)
-and `src/analyze.js` (the scorecard).
+A C++ trace at 2 of 2 reachable is complete at function level,
+not 28 short. Source of truth: `src/labels.js` (the reachable
+sets) and `src/analyze.js` (the scorecard).
 
 ## findingsTruncated
 

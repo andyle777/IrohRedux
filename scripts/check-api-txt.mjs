@@ -6,10 +6,8 @@
 // passes the generated txt/API.txt. The two are the same file by
 // construction (the bundle copies API.md verbatim), so a flag missing
 // from either fails the same way. Flags are the --word tokens in the
-// --help output. (1.0.1 has no subcommands — capabilities, doctor,
-// serve, node do not exist in this generation — so no subcommand
-// words are checked; the loop below only adds a word when --help
-// actually lists it.)
+// --help output; subcommands (capabilities, doctor, serve, node) are
+// checked as words too, since --help lists them as commands.
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";

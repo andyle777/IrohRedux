@@ -36,8 +36,8 @@
 //     events per region (always). `value` is the per-statement ratio
 //     when available, else per-region, and `denominator` says which.
 
-import { CATEGORY } from "./labels";
-import { parse } from "./utils";
+import { CATEGORY, reachableCategories } from "./labels";
+import { parse, withProgramOutputOnStderr, withProgramOutputOnStderrAsync } from "./utils";
 import { classifyWindow } from "./neurons";
 
 export const ANALYZE_DEFAULTS = {
@@ -367,8 +367,60 @@ export function analyze(events, options) {
     });
   }
 
+  // Unclosed frames (1.1.1, M3): a generator closed early
+  // (.return() / .close()) leaves a FUNCTION_ENTER with no matching
+  // FUNCTION_LEAVE or FUNCTION_RETURN — the tracer cannot observe the
+  // close, so the frame dangles. The call depth is still correct (the
+  // yield already dropped it), and the analysis treats an ENTER still
+  // open at the end of the trace as closed, with this note, rather
+  // than silently dropping it. A plain function closes with
+  // FUNCTION_RETURN; a generator run to completion closes with
+  // FUNCTION_LEAVE.
+  let openFrames = [];
+  for (let ii = 0; ii < events.length; ++ii) {
+    let e = events[ii];
+    if (e.event === "FUNCTION_ENTER") {
+      openFrames.push({
+        name: e.name || null,
+        indent: typeof e.indent === "number" ? e.indent : null,
+      });
+    } else if (e.event === "FUNCTION_LEAVE" || e.event === "FUNCTION_RETURN") {
+      let popped = false;
+      for (let jj = openFrames.length - 1; jj >= 0; --jj) {
+        if (
+          openFrames[jj].indent === e.indent ||
+          openFrames[jj].indent === null ||
+          typeof e.indent !== "number"
+        ) {
+          openFrames.splice(jj, 1);
+          popped = true;
+          break;
+        }
+      }
+      if (!popped && openFrames.length > 0) openFrames.pop();
+    }
+  }
+  let unclosedFrames = openFrames.length > 0
+    ? {
+        count: openFrames.length,
+        frames: openFrames.map((f) => f.name),
+        note: "Frames still open at the end of the trace (e.g. a generator closed early with .return()/.close()) — treated as closed. The call depth is unaffected: the yield already dropped the frame.",
+      }
+    : null;
+
   // --- Scorecard -------------------------------------------------------
-  // Coverage: categories fired vs total categories.
+  // Coverage: categories fired vs the categories this tracer can
+  // reach (1.1.1, F4). The denominator is the reachable set for the
+  // trace's language, not the whole model: a C++ trace firing CALL
+  // and FUNCTION is 2 of 2 reachable, not 2 of 30. `missingCategories`
+  // lists the reachable categories that did NOT fire — the ones a
+  // reader could have seen but did not. A consumer must never treat
+  // a missing `reachable` field as `total`: that would read a
+  // non-JS trace as if it were JavaScript.
+  let language = options.language || "javascript";
+  let reachableList = reachableCategories(language);
+  let reachableSet = {};
+  for (let ii = 0; ii < reachableList.length; ++ii) reachableSet[reachableList[ii]] = true;
   let totalCategories = Object.keys(CATEGORY).length;
   let firedSet = {};
   for (let ii = 0; ii < events.length; ++ii) {
@@ -376,19 +428,20 @@ export function analyze(events, options) {
   }
   let firedCategories = Object.keys(firedSet).sort();
   let missingCategories = [];
-  let allCategories = Object.keys(CATEGORY);
-  for (let ii = 0; ii < allCategories.length; ++ii) {
-    if (!firedSet[allCategories[ii]]) missingCategories.push(allCategories[ii]);
+  for (let ii = 0; ii < reachableList.length; ++ii) {
+    if (!firedSet[reachableList[ii]]) missingCategories.push(reachableList[ii]);
   }
   let coverage = {
     fired: firedCategories.length,
+    reachable: reachableList.length,
     total: totalCategories,
-    value: totalCategories > 0
-      ? Math.round((firedCategories.length / totalCategories) * 10000) / 10000
+    value: reachableList.length > 0
+      ? Math.round((firedCategories.length / reachableList.length) * 10000) / 10000
       : 0,
     firedCategories: firedCategories,
     missingCategories: missingCategories,
-    note: "Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
+    note: firedCategories.length + " of " + reachableList.length + " reachable for a " + language +
+      " trace (" + totalCategories + " exist in the model). Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
   };
 
   // Fidelity: observed regions vs all regions. Observed = distinct
@@ -470,6 +523,7 @@ export function analyze(events, options) {
     infos: infos,
     maxCallDepth: maxDepth,
     distinctRegions: observedRegions,
+    unclosedFrames: unclosedFrames,
   };
 
   return { findings: findings, scores: scores, summary: summary, neuron: neuron };
@@ -478,9 +532,17 @@ export function analyze(events, options) {
 // Trace a script and analyze it in one call. Options are trace()'s,
 // plus `analyze` (thresholds / source override — `source` defaults
 // to the code being traced). Returns { events, result, analysis }.
+// Like the async version below, the traced run goes through
+// withProgramOutputOnStderr: the program's own prints are
+// redirected to stderr for the duration, so a library caller's
+// stdout stays theirs (item-6 extension — the async pair got this
+// first; the sync pair was measured leaking the same way).
 export function analyzeTrace(code, options) {
   options = options || {};
-  let out = this.trace(code, options);
+  let iroh = this;
+  let out = withProgramOutputOnStderr(function() {
+    return iroh.trace(code, options);
+  });
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -488,12 +550,18 @@ export function analyzeTrace(code, options) {
 
 // Async version of analyzeTrace(): scripts with top-level await, via
 // traceAsync(). Returns a Promise of { events, result, analysis }.
+// The traced run goes through withProgramOutputOnStderrAsync: the
+// program's own prints are redirected to stderr for the duration,
+// so a library caller's stdout stays theirs (the CLI paths got the
+// same protection in round 3; the library paths are the follow-up).
 export function analyzeTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
-  return iroh.traceAsync(code, options).then(function(out) {
+  return withProgramOutputOnStderrAsync(function() {
+    return iroh.traceAsync(code, options);
+  }).then(function(out) {
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
   });
 }

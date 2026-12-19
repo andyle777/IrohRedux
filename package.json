@@ -47,7 +47,7 @@
     "url": "https://github.com/andyle777/IrohRedux/issues"
   },
   "engines": {
-    "node": ">= 18"
+    "node": ">= 22"
   },
   "scripts": {
     "dist": "npm run build && npm run browser",
@@ -61,13 +61,17 @@
     "check:api-txt": "node scripts/check-api-txt.mjs",
     "build:ai-bundle": "node scripts/build-ai-bundle.mjs",
     "test:types": "tsc --noEmit --strict --module esnext --moduleResolution bundler --target es2022 tests/types.ts",
-    "check:matrix": "tools/check-translate-matrix.sh"
+    "check:matrix": "tools/check-translate-matrix.sh",
+    "codegen:irohscript": "npm run build && node scripts/compile-irohscript-core.mjs && npm run build",
+    "check:dist": "node scripts/check-dist-drift.mjs",
+    "check:summary": "node scripts/check-suite-summary.mjs"
   },
   "devDependencies": {
     "@rollup/plugin-buble": "^1.0.3",
     "@rollup/plugin-commonjs": "^29.0.3",
     "@rollup/plugin-json": "^6.1.0",
     "@rollup/plugin-node-resolve": "^16.0.3",
+    "fast-check": "^4.10.3",
     "rollup": "^4.68.7",
     "typescript": "^7.0.2"
   },

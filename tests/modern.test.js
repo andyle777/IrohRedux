@@ -7,6 +7,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { skipIfMissing } = require("./capabilities");
 const Iroh = require("../dist/iroh-node.js");
 
 function run(code) {
@@ -29,11 +30,13 @@ test("RegExp v flag traces", () => {
   assert.equal(run("const r = /[\\p{Letter}]/v; r.test('a');"), true);
 });
 
-test("RegExp modifiers trace", () => {
+test("RegExp modifiers trace", (t) => {
+  skipIfMissing(t, "regexpModifiers");
   assert.equal(run("const r = /(?i:a)b/; r.test('Ab');"), true);
 });
 
-test("using declarations trace, and disposal runs", () => {
+test("using declarations trace, and disposal runs", (t) => {
+  skipIfMissing(t, "usingDeclarations");
   assert.equal(
     run("{ using x = { [Symbol.dispose]() { globalThis.__m1 = true; } }; 1; } globalThis.__m1;"),
     true
@@ -44,7 +47,8 @@ test("using declarations trace, and disposal runs", () => {
   );
 });
 
-test("using declarations fire VAR events", () => {
+test("using declarations fire VAR events", (t) => {
+  skipIfMissing(t, "usingDeclarations");
   let stage = new Iroh.Stage("{ using x = { [Symbol.dispose]() {} }; 1; }");
   let names = [];
   stage.addListener(Iroh.VAR).on("before", (e) => names.push(e.name));
@@ -52,14 +56,17 @@ test("using declarations fire VAR events", () => {
   assert.ok(names.includes("x"));
 });
 
-test("await using traces", async () => {
+test("await using traces", async (t) => {
+  skipIfMissing(t, "awaitUsing");
   let result = await runAsync(
     "async function f() { await using x = { [Symbol.asyncDispose]() { return Promise.resolve(); } }; return 9; } f();"
   );
   assert.equal(result, 9);
 });
 
-test("runtime features that needed no syntax change still trace", () => {
+test("runtime features that needed no syntax change still trace", (t) => {
+  skipIfMissing(t, "promiseTry");
+  skipIfMissing(t, "regexpEscape");
   // Object.groupBy returns a null-prototype object, so compare through
   // JSON rather than deepEqual (which checks prototypes in strict mode).
   assert.deepEqual(
@@ -84,10 +91,81 @@ test("bare blocks return their completion value", () => {
   assert.equal(run("{ { 2; } }"), 2);
 });
 
-test("Stage constructor honours parser options", () => {
+test("Stage constructor honours parser options", (t) => {
+  skipIfMissing(t, "usingDeclarations");
   // The constructor used to take `opt` and silently drop it.
   let code = "function f() { using x = { [Symbol.dispose]() {} }; return 1; } f();";
   assert.throws(() => new Iroh.Stage(code, { ecmaVersion: 2022 }), { name: "SyntaxError" });
   let stage = new Iroh.Stage(code);
   assert.equal(eval(stage.script), 1);
+});
+
+test("new on a non-constructor throws exactly like untraced code (OP_NEW parity)", () => {
+  // Same family as the DEBUG_FUNCTION_CALL fix: DEBUG_OP_NEW read
+  // ctor.name before checking the constructor was a function, so
+  // `new null()` threw an Iroh-internal "Cannot read properties of
+  // null (reading 'name')" and `new 5()` threw "event.ctor is not a
+  // constructor" instead of the engine's "<callee> is not a
+  // constructor". No OP_NEW event fires for a construction that
+  // cannot happen.
+  for (let code of ["new null()", "new 5()", "new undefined()", "new (1)()"]) {
+    let untraced;
+    try { eval(code); } catch (e) { untraced = e.constructor.name + ": " + e.message; }
+    let traced;
+    try { Iroh.trace(code); } catch (e) { traced = e.constructor.name + ": " + e.message; }
+    assert.equal(traced, untraced, code);
+  }
+});
+
+test("ES2026: the three features Node 24 already has trace correctly", async (t) => {
+  skipIfMissing(t, "errorIsError");
+  // Array.fromAsync (Node 22+): async iterable -> array.
+  assert.deepEqual(
+    await runAsync("async function* gen() { yield 1; yield 2; yield 3; } Array.fromAsync(gen());"),
+    [1, 2, 3]
+  );
+  // JSON.rawJSON (Node 21+): a 2^53+1 integer survives stringify only
+  // as raw JSON, and the JSON.parse reviver sees the source text.
+  assert.equal(run("JSON.stringify(JSON.rawJSON('9007199254740993'));"), "9007199254740993");
+  assert.deepEqual(
+    run("JSON.parse('{\"n\": 9007199254740993}', (key, value, context) => key === 'n' ? context.source : value);"),
+    { n: "9007199254740993" }
+  );
+  // Error.isError (Node 24.3+).
+  assert.deepEqual(
+    run("[Error.isError(new Error('x')), Error.isError(new TypeError()), Error.isError({}), Error.isError('boom')];"),
+    [true, true, false, false]
+  );
+});
+
+test("ES2026: calls to methods the runtime lacks throw the natural TypeError", () => {
+  // Four of the seven ES2026 features are plain library calls that
+  // Node 24.22.1 does not have yet: Uint8Array base64/hex needs
+  // Node 25, Map upserts and Iterator.concat need Node 26, and
+  // Math.sumPrecise is not in Node 24 at all. Before the fix, tracing
+  // one masked the natural error with an Iroh-internal
+  // "Cannot read properties of undefined (reading 'name')" (or, for a
+  // non-function value, "before.call.apply is not a function").
+  // Traced code must now fail exactly like untraced code. The
+  // per-feature checks only run where the runtime still lacks the
+  // method, so the test stays green on newer runtimes.
+  const missing = [
+    ["Uint8Array.fromBase64('aGk=');", typeof Uint8Array.fromBase64],
+    ["let m = new Map(); m.getOrInsert('k', 1);", typeof Map.prototype.getOrInsert],
+    ["Iterator.concat([1].values(), [2].values()).toArray();", typeof Iterator.concat],
+    ["Math.sumPrecise([0.1, 0.2]);", typeof Math.sumPrecise],
+  ];
+  for (const [code, type] of missing) {
+    if (type !== "undefined") continue;
+    let plain = null;
+    try { eval(code); } catch (e) { plain = e; }
+    let traced = null;
+    try { run(code); } catch (e) { traced = e; }
+    assert.ok(plain instanceof TypeError, code);
+    assert.ok(traced instanceof TypeError, code);
+    assert.equal(traced.message, plain.message, code);
+  }
+  // The same parity for a method missing on any object, on any runtime.
+  assert.throws(() => run("let o = {}; o.nope();"), /o\.nope is not a function/);
+  assert.throws(() => run("(1)();"), /1 is not a function/);
 });
