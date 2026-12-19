@@ -2,6 +2,258 @@
 
 ## Unreleased
 
+- Fix (2026-11-22, Amendment A13): the BASIC -> JavaScript leg
+  prints booleans, commas and glued values exactly like the
+  interpreter. A printed or stored comparison/AND/OR/NOT result
+  emits as a parenthesized ternary to 1/0, so `PRINT 1 = 1`
+  prints "1" (basic.py's format_value prints True as "1") instead
+  of JavaScript "true". The ',' separator between PRINT values
+  appends one space like the interpreter, not a tab ("1 2"). A
+  trailing ';' or ',' holds the line open the way the
+  interpreter's pending buffer does: the held text completes at
+  the next line-ending PRINT or a prompted INPUT and flushes at
+  the end of the run, in the mainline and inside the GOTO
+  dispatch machine alike (`PRINT "a";` / `PRINT "b"` prints "ab"
+  on one line; `PRINT "e",` at END prints "e" plus the final
+  newline). Glue joins parenthesize a folded +/- item so
+  `PRINT "a"; 1 + 2` prints "a3" instead of the old "a12", and
+  the boolean ternary is parenthesized so `PRINT "a"; 1 = 1`
+  prints "a1" instead of the ternary swallowing the whole glue
+  chain ("1"). A held line's recorded PRINT/exit sites shift with
+  the GOTO machine's spliced declarations, so a trailing
+  separator inside a dispatch-machine loop still flushes at END.
+  Conditions keep their raw boolean shape (IF/WHILE emit as
+  before), and programs without printed booleans, comma
+  separators, held lines or glued folds keep their emitted code
+  and report byte for byte (guard test).
+  813 -> 822 tests (535 -> 544 Node).
+- Fix (2026-11-22, Amendment A12): a LET, DIM or INPUT first
+  declared inside a loop or IF body keeps its flat scope on the
+  BASIC -> JavaScript leg, the same doctrine as A11 extended from
+  FOR variables to every declaration site. The old lowering
+  declared such a name with a block-scoped `let` inside the body,
+  so `FOR A` / `LET X = A` / `NEXT A` / `PRINT X` crashed with
+  ReferenceError while basic.py's single program-wide vars dict
+  printed the value ("2", "20" for a DIM, "7,9,9" for an INPUT,
+  "5" in a WHILE body, "5" in an IF THEN branch, "n2" for a
+  string LET). The declaration now hoists to a program-level var
+  initialized the BASIC way (0, or "" for string names) with a
+  named once-per-program report note, and the site becomes a
+  bare assignment. The GOTO dispatch machine is exempt (its
+  hoistDecl already places main-flow names) and FOR variables
+  stay A11's. Programs without a declaration inside a nested
+  block keep their emitted code and report byte for byte (guard
+  test).
+  808 -> 813 tests (530 -> 535 Node).
+- Fix (2026-11-22, Amendment A11): a nested FOR's loop variable keeps
+  its flat scope on the BASIC -> JavaScript leg. The old lowering
+  declared the inner FOR's variable with a block-scoped `let` inside
+  the enclosing loop body, so a mainline read after the loops
+  (PRINT I; J) crashed with ReferenceError while basic.py's flat
+  vars dict printed the value ("43"), and a self-referential inner
+  bound (FOR J = J TO 2) re-read undefined each outer pass instead
+  of the flat value. A FOR whose variable is first declared inside
+  another loop's body (or a WHILE body) now hoists to a
+  program-level var initialized the BASIC way (0, or "" for string
+  names) with a named report note - the same doctrine as the A8
+  subroutine hoist. The GOSUB and GOTO-machine paths already kept
+  flat scope and stay untouched. Programs without a nested FOR keep
+  their emitted code and report byte for byte (guard test).
+  803 -> 808 tests (525 -> 530 Node).
+- Feature (2026-11-22, Amendment A10): JavaScript "/" and && / ||
+  keep their VALUE on the Python leg, not their category. The old
+  lowering typed a && / || as a boolean, so console.log(a && b) and
+  `${a && b}` printed "false"/"true" where JavaScript prints the
+  operand itself ("0"/"1"); and a division was emitted raw, so Python's
+  always-float "/" printed "3.0" where JavaScript prints "3" - and the
+  float-ness then leaked into every downstream product
+  (f = 6 / 2; f * 2 printed "6.0"). Now a logical expression prints
+  as its operands' common type (homogeneous real booleans, the old
+  correct class, still print "true"/"false" byte for byte), and a
+  division rides a value-level `__iroh_jsdiv` helper (the
+  `__iroh_jsmod` doctrine): an integral quotient within the safe-
+  integer range comes back int, so it prints bare and stays int-exact
+  in later arithmetic, while the emitted call is typed double so
+  string boundaries still format through `__iroh_jsnum` (1e22 / 10
+  prints "1e+21" exactly like JS). Division by zero still raises
+  Python's ZeroDivisionError, surfaced by the verify block - the same
+  accepted gap as "%" (documented by design). The helper body uses
+  only back-translatable tokens (no isinstance/float), so the
+  JS -> Python -> JS round-trip property lowers its def to a working
+  JavaScript function - CI caught the first body rendering
+  isinstance() into undefined JS - and an infinite quotient returns
+  the float instead of crashing Python's int(inf) OverflowError
+  (1e308 / 1e-308 prints Infinity, like JS). The C++ leg is
+  untouched: no jsdiv, no ternary change, zero churn. 797 -> 803
+  tests (519 -> 525 Node).
+- Feature (2026-11-22, Amendment A9): a read of an unwritten
+  BASIC variable lowers to its BASIC default (0, or `""` for
+  string names), matching basic.py. The old lowering crashed on
+  the undeclared binding (PRINT of a name no LET ever wrote), hit
+  a TDZ crash on a self-referential first `LET A = A + 1`, ran
+  `FOR I = I TO N` with zero passes instead of basic's, and the
+  string default crashed too. Now a read of a not-yet-declared
+  name hoists it to a program-level `var` initialized 0 (or `""`),
+  and a self-referential first LET or FOR bound hoists the same
+  way, each with a per-name report note; a numeric read never
+  matches a string name (X vs X$ is checked exactly, by walking
+  the expression tuples, never by scanning emitted text).
+  Programs with no unwritten reads keep the previous output byte
+  for byte. 789 -> 797 tests (511 -> 519 Node).
+- Feature (2026-11-22, Amendment A8): a variable declared inside a
+  BASIC GOSUB subroutine body is program-wide, matching the
+  interpreter, which keeps one program-wide vars dict. The old
+  lowering gave a subroutine's first LET a function-scoped `let`,
+  so a sub write was invisible to the mainline (a read after the
+  GOSUB crashed), a value did not persist across calls, and a
+  name shared with the mainline silently diverged. The lowering
+  now hoists a subroutine-declared name to a program-level `var`
+  initialized like an untouched BASIC read (0, or `""` for string
+  names), and the declaration site becomes a bare assignment, so
+  the subroutine, the mainline, and the GOTO pc-dispatch machine
+  all share one binding; the report carries a named note.
+  GOSUB-free programs keep the legacy straight-line output,
+  byte for byte. 783 -> 789 tests (505 -> 511 Node).
+- Feature (2026-11-22, Amendment A7): a BASIC GOTO lowers to
+  JavaScript through the program-counter dispatch machine the v1
+  stub always named as its follow-up (basic.py's interpreter walks
+  its slots with pc arithmetic, so the mainline becomes
+  `__pcw: while (true) switch (__pc)`: one case per basic block, a
+  case start exactly at every valid target's line slot, a GOTO a
+  jump of `__pc`, machine declarations hoisted ahead as `var`
+  because a case can be re-entered). The IF GOTO shortcut,
+  backward jumps, GOTO out of a FOR/WHILE body, jumps from
+  mid-line on multi-statement lines, and re-entered loop headers
+  all round-trip against the interpreter (test-first parity).
+  Loud stubs by design: a GOTO into a loop body, into or inside a
+  GOSUB subroutine, and a GOTO to an undefined line. 774 -> 783
+  tests (496 -> 505 Node).
+- Feature (2026-11-22, Amendment A6): a JavaScript `for-of` lowers
+  into the BASIC-family legs instead of stubbing, and `for-in`
+  stays a loud stub by design (no v1 target has an object
+  surface). To BASIC, an array iterable rides DIM + FOR/NEXT: an
+  inline literal is hoisted once through the declaration
+  machinery into a minted `__for_of_arr_N` and a minted
+  `__for_of_idx_N` walks `0..n-1`, re-assigning the loop variable
+  from the array each pass; a variable joins only while it is
+  known to hold its original array literal (a translate-time
+  fact — the bootstrap has no LEN at runtime; a reassignment
+  retires the fact and stubs loudly); a string literal unrolls
+  one pass per character; calls inside the literal ride the
+  GOSUB lifts. To IrohScript, array and string literals unroll
+  one pass per item (first pass declares, later passes assign —
+  the flat-scope re-binding the for-desugar makes); a runtime
+  iterable is a loud stub because the language has no array
+  type. Bug fix in the same amendment: the C++ leg emitted
+  `for (auto c : "hi")`, whose walk includes the NUL terminator —
+  a silent divergence with `report.ok true`; the literal is now
+  wrapped in `std::string(...)` and a compiled-and-run test
+  catches the stray byte. 774 tests (496 Node + 25 Python + 9
+  C++ + 244 IrohScript/BASIC).
+- Tests (2026-11-22, A5 follow-up, BASIC-source WHILE legs closure):
+  the BASIC `WHILE/WEND` legs were already functional end to end
+  (Amendment A4 opened BASIC to JavaScript; the in-place two-hop
+  covers the rest), so this closes the two genuine gaps the audit
+  found, no source changes: a nested WHILE/WEND program rides both
+  hops (BASIC to Python `while`, then to the IrohScript `LOOP`) and
+  round-trips its answer through both engines, and a BASIC WHILE
+  program translates to C++ and is compiled and run, its output
+  checked. Two new Node tests (46 in the file now); the suite goes
+  756 to 758. Docs updated (README, GETTING_STARTED) with the
+  four-leg reach and the new counts.
+- Feature (2026-11-22, Amendment A5): a JavaScript `do-while` now
+  lowers into IrohScript and BASIC instead of stubbing. Neither
+  target has a post-test loop, so the lowering mints one fresh Bool
+  flag per do-while (`LET __do_while_flag_N : Bool = TRUE`,
+  `LOOP <flag>`, the body, `<flag> = <test>`, `END LOOP`; to BASIC:
+  `LET <flag> = -1`, `WHILE <flag>`, the body, `LET <flag> =
+  <test>`, `WEND`) — the body runs once before the first test
+  either way, and the test runs exactly once per pass, so runs
+  match the JavaScript one for one, proven by round trips through
+  both bootstrap interpreters in the tests. The minted name is
+  checked against the program's identifier set, so it cannot
+  collide with a user name (a colliding user variable forces the
+  next flag number). One stub stays, on the BASIC leg only, by
+  parity with `while`: a call inside the condition cannot be hoisted
+  to a GOSUB from the re-tested WHILE line. Suite 750 -> 756
+  (+6 Node: 3 IrohScript round trips incl. the collision and nested
+  cases, 2 BASIC round trips, 1 condition-call stub).
+- Minor fix (2026-11-22, found in the post-rollback test run): the
+  JavaScript leg now reroutes a traced program's `console.log` /
+  `console.info` to stderr for the duration of the CLI run, so
+  stdout stays pure JSON lines — matching every other leg (python,
+  irohscript, basic, cpp already redirect the program's stdout
+  while it runs). Before, a traced `console.log` mixed plain
+  program output into the event stream, breaking the
+  lines-are-JSON contract the docs promise and the CLI tests rely
+  on (the `--json`-style parse-all-every-line pattern). Covers the
+  plain trace, `--analyze`, `--scan`, `--live`, `--verify`'s second
+  run, `--direct` and `--synthesize`. One new CLI test (node 472,
+  total 750).
+- Amendment A4 (2026-11-21, the WHILE/WEND patch): the while lowers
+  between JavaScript and BASIC, both directions, and the classic
+  column lights up end to end. A JavaScript `while` becomes
+  `WHILE <cond> / ... / WEND` — the bootstrap interpreter's own
+  test-first construct (1.1.1 M5) — so the semantics match by
+  definition; BASIC `WHILE ... WEND` becomes a JavaScript `while`
+  through the FOR/NEXT-style depth-matching pairing. A BASIC WHILE
+  program now rides both translate hops (to Python `while`, and to
+  the IrohScript `LOOP` via Amendment A2). One new loud stub, on
+  purpose: a call inside a JavaScript while condition cannot be
+  hoisted to a GOSUB before the loop (unlike FOR bounds), because
+  the WHILE line is re-tested every pass. +5 Node tests net (the
+  old JS->BASIC stub test rewritten as a round trip, zero-iteration
+  BASIC while, the condition-call stub, BASIC->JS round trip,
+  WEND-without-WHILE stub, both two-hop WHILE round trips; suite
+  466 -> 471). API.md, README.md (counts 744 -> 749, BASIC
+  bullet), GETTING_STARTED.md updated.
+- Amendment A3 (2026-11-21, the for-desugar patch): a JavaScript
+  for-loop desugars into IrohScript instead of stubbing — the init
+  statement (LET with its inferred type, or an assignment),
+  `LOOP <test>` (True when the loop has no test), the body, the
+  update statement, `END LOOP`. That is the JavaScript definition
+  of a for loop, so the ordering is exact: init once, test before
+  the body, update after it (pinned by a test whose body moves the
+  loop variable: 0 then 2). Every piece keeps its own stub rules,
+  and the loop variable stays in scope after the loop (flat
+  IrohScript scope, noted in the report, the same simplification
+  the BASIC leg makes); a do-while still cannot be test-first.
+  +5 Node tests (the old stub example f(5)=10 now round-trips,
+  body-before-update ordering, zero-iteration, step update,
+  LOOP True with RETURN; suite 462 -> 466). API.md, README.md
+  (counts 740 -> 744), GETTING_STARTED.md updated.
+- Amendment A2 (2026-11-21, the lowering patch): the conditional
+  IrohScript LOOP now lowers both directions. IrohScript
+  `LOOP <Bool-expr>` emits a JavaScript `while` in translate() and
+  compileIrohscript(); a JavaScript `while` emits
+  `LOOP <Bool> ... END LOOP` into IrohScript, round-trip tested
+  through the interpreter. The bridge AST view is ast_with_conds:
+  to_dict() plus the grafted Loop cond (golden to_dict stays
+  byte-stable, asserted by test; the graft walk asserts length
+  parity so a dropped statement can never pass silently). The
+  legacy bare LOOP still never lowers (stub in translate, throw in
+  compileIrohscript, error points at the conditional form); a
+  do-while cannot be test-first and is a loud stub; for-loops into
+  IrohScript remain out of v1 scope, reason updated. +5 Python
+  tests (AST graft view; suite 239 -> 244), +5 Node tests
+  (conditional-loop lowering round trips both ways, zero-iteration
+  while, do-while stub, codegen Sum(n) runs; suite 457 -> 462).
+  API.md, README.md, GETTING_STARTED.md, irohscript README, and a
+  dated addendum in the spec's Amendment A1 section updated.
+- Amendment A1 (2026-11-21): the IrohScript LOOP exit rule, decided.
+  `LOOP <Bool-expr> ... END` (or `END LOOP`) is test-first like IF:
+  the checker requires a Bool condition ("LOOP condition must be
+  Bool, got ..."), the body runs while it is true, and the tracer
+  emits one LOOP_TEST per test plus one LOOP_ENTER per loop instance
+  (the python-leg event shape), so HOT_LOOP and ZERO_ITERATION_LOOP
+  now fire for IrohScript. The legacy bare `LOOP ... END` still
+  errors at run time; the message now points at the amendment.
+  IrohScript coverage denominators go 4 to 5 (adding LOOP). Root
+  cause found en route, pinned by a test: IrohCore.canonicalize
+  rebuilt Loop without the condition, so the parsed cond never
+  reached the IR. compileIrohscript still does not lower loops —
+  either form — and says so by name. Spec (appended amendment),
+  README, GETTING_STARTED, API, and irohscript README updated.
 - 1.1.1 patch (in place, same version, no 1.1.2, no version bump):
   template literals to Python now emit concatenation, not
   f-strings — `` `a=${"lit"}` `` becomes `("a=" + "lit")` — so the
@@ -604,8 +856,8 @@ is now 348 tests (314 Node + 25 Python + 9 C++).
   is a double (plain `%` for ints); Python → JS emits the floored form
   `((l % r) + r) % r` and the old `noteOnce("mod", ...)` warning is
   gone — the warning was a confession, not a fix. Probed: `-5 % 3`
-  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives -1
-  (JS) / -1 (floored, same), `-5.5 % 2` gives -1.5 (JS) / 0.5
+  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives 2
+  (JS) / -1 (floored), `-5.5 % 2` gives -1.5 (JS) / 0.5
   (floored).
 - Numbers print like JS numbers now. `__iroh_jsnum(double)` in C++
   and `__iroh_jsnum(v)` in Python implement ECMAScript
