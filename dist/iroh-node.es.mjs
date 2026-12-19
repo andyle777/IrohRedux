@@ -151,7 +151,7 @@ let CATEGORY = {};
 })();
 
 (() => {
-  let ii = 0;  
+  let ii = 0;
   OP["="] = ii++;
   OP["+"] = ii++;
   OP["-"] = ii++;
@@ -187,6 +187,39 @@ let CATEGORY = {};
   OP["--"] = ii++;
 
 })();
+
+// Reachable categories per tracer (1.1.1, F4): the categories each
+// tracer CAN emit, read from the tracer's own emit sites — not from
+// one program's run, which might not exercise them all. A C++ trace
+// firing 2 categories is complete for its tracer (2 of 2 reachable),
+// not 28 short (2 of 30). The sets are:
+//   javascript: the Stage emits all 30 (the full engine).
+//   python: python/iroh/trace.py _emit sites — ASSIGN, CATCH, CALL,
+//     FUNCTION, IF, LOOP.
+//   cpp: cpp/iroh_trace_rt.cpp emit sites — CALL, FUNCTION only
+//     (function-level by design; no loop/branch instrumentation).
+//   irohscript: irohscript/src/tracer.py sink.emit sites — ASSIGN,
+//     CALL, FUNCTION, IF, LOOP (LOOP since Amendment A1, the
+//     conditional LOOP <Bool-expr> form).
+//   basic: irohscript/src/basic_trace.py sink.emit sites — ASSIGN,
+//     CALL, FUNCTION, IF, LOOP.
+// A language not listed here (or an unknown one) falls back to all
+// 30, which is the JavaScript default — and that fallback is the
+// reason a consumer must never treat a missing `reachable` field as
+// `total`: it would read a non-JS trace as if it were JS.
+const REACHABLE_CATEGORIES = {
+  javascript: null, // null = all categories (the full engine)
+  python: ["ASSIGN", "CATCH", "CALL", "FUNCTION", "IF", "LOOP"],
+  cpp: ["CALL", "FUNCTION"],
+  irohscript: ["ASSIGN", "CALL", "FUNCTION", "IF", "LOOP"],
+  basic: ["ASSIGN", "CALL", "FUNCTION", "IF", "LOOP"],
+};
+
+function reachableCategories(language) {
+  let list = REACHABLE_CATEGORIES[language];
+  if (list === void 0 || list === null) return Object.keys(CATEGORY);
+  return list.slice();
+}
 
 // Astring is a tiny and fast JavaScript code generator from an ESTree-compliant AST.
 //
@@ -8057,6 +8090,9 @@ function uBranchHash() {
 // patch runs can interleave and collide; every counter is consumed
 // only inside one patch run (hashes, temp vars, anonymous-function
 // names, frame and patcher uids), so resetting per run is safe.
+// The Stage key is deliberately NOT one of these counters: it
+// identifies a live Stage in Iroh.stages (src/stage/index.js keeps
+// its own never-reset sequence), so it must stay unique across runs.
 function resetPatchCounters() {
   utvidx = 1;
   uidx = 1;
@@ -8095,8 +8131,14 @@ function categoryName(category) {
   return String(category);
 }
 
-function safeValue(value, depth, seen) {
+function safeValue(value, depth, seen, owner) {
   if (value === null) return null;
+  // A traced program's `Iroh` is the engine instance itself: serializing
+  // the live singleton embeds its mutable state (the stages map, the
+  // assertion record), so two traces of one program are never
+  // byte-identical. Emit a stable token instead. `owner` is the instance
+  // eventToJSON was called on; callers that pass none keep the old shape.
+  if (owner !== void 0 && value === owner) return "[Iroh]";
   switch (typeof value) {
     case "undefined": return null;
     case "function": return "[Function " + (value.name || "anonymous") + "]";
@@ -8107,28 +8149,203 @@ function safeValue(value, depth, seen) {
     case "boolean":
       return value;
   }
-  if (value instanceof Error) return { error: value.message };
-  if (typeof value.then === "function") return "[Promise]";
+  // `instanceof` walks the prototype chain, so a Proxy with a
+  // throwing getPrototypeOf trap — or a throwing `message` getter
+  // on an Error — would abort the trace the same way the throwing
+  // `then` getter did. Guard the whole branch and fall back like
+  // any other unserializable value.
+  try {
+    if (value instanceof Error) return { error: value.message };
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  // A throwing getter (e.g. `get then() { throw ... }`) must not abort
+  // the trace: the traced program merely passes the object along and
+  // never reads `.then`. Read it guarded and fall back like any other
+  // unserializable value.
+  let then;
+  try {
+    then = value.then;
+  } catch (e) {
+    return "[Unserializable]";
+  }
+  if (typeof then === "function") return "[Promise]";
   if (depth <= 0) return "[Object]";
   if (seen.has(value)) return "[Circular]";
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.map((v) => safeValue(v, depth - 1, seen));
+    // Element access on a Proxy array can throw the same way: guard
+    // the whole walk, not just each element.
+    try {
+      return value.map((v) => safeValue(v, depth - 1, seen, owner));
+    } catch (e) {
+      return "[Unserializable]";
+    }
   }
   let out = {};
   // Indexed loop, not for...of: the browser bundle is transpiled by
   // buble, which cannot compile for...of.
-  let keys = Object.keys(value);
+  // Object.keys sits outside the per-key try below, so a Proxy whose
+  // ownKeys trap throws (or a throwing [[OwnPropertyKeys]]) would
+  // abort the trace even though the program never enumerates the
+  // object. Guard it the same way.
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch (e) {
+    return "[Unserializable]";
+  }
   for (let ii = 0; ii < keys.length; ++ii) {
     let key = keys[ii];
     try {
-      out[key] = safeValue(value[key], depth - 1, seen);
+      out[key] = safeValue(value[key], depth - 1, seen, owner);
     } catch (e) {
       out[key] = "[Unserializable]";
     }
   }
   return out;
 }
+// Point the caller's stdout routes at stderr for the duration of
+// a traced run, and hand back a function that restores them — or
+// null when there is nothing to protect. The CLI has wrapped its
+// own in-process run paths this way since round 3
+// (withProgramOutputOnStderr in cli/iroh.js) so its stdout stays a
+// pure JSONL stream; the library entry points had no equivalent, so
+// a library caller's stdout took the traced program's prints raw
+// (round-3.1 follow-up). The swap: every stdout-writing console
+// method is replaced by the same method of one Console instance
+// bound to stderr (one shared instance — the stateful partners
+// time/timeEnd, count/countReset, group/groupEnd must share state),
+// and process.stdout.write is pointed at stderr too, since a
+// program writing to stdout directly bypasses console entirely.
+// fs.writeSync(1, …) / fs.write(1, …) bypass BOTH of those swaps —
+// they write to the raw descriptor, never touching
+// process.stdout.write — so, where the fs module can be reached,
+// an fd-1 first argument is rewritten to fd 2 for the run as well.
+// The CLI's guard (withProgramOutputOnStderr in cli/iroh.js) has
+// done this since the round-3.1 follow-up; the library guard
+// shipped without it, so the fd-1 bypass stayed open for library
+// callers (Live Test #1 defect D1). fs is reached through the
+// CJS bundle's `require`, the getChildProcessSync pattern in
+// irohscript-bridge.js: in the ESM and browser bundles `require`
+// is undefined, so the fs redirect is skipped there (the console
+// and stdout.write swaps still apply) — a static node:fs import
+// would break the browser build. Outside Node (the browser
+// bundle) there is no process stdout to protect, so the run goes
+// ahead unwrapped (null restore). A nested swap captures the
+// outer swap's state as its originals, so restoring the inner one
+// hands control back to the outer, which restores the true
+// originals when it finishes.
+function swapProgramOutputToStderr() {
+  if (
+    typeof process === "undefined" || !process.stdout ||
+    typeof process.stdout.write !== "function" ||
+    !process.stderr || typeof process.stderr.write !== "function" ||
+    typeof console === "undefined" || typeof console.Console !== "function"
+  ) {
+    return null;
+  }
+  let stderrConsole = null;
+  try {
+    stderrConsole = new console.Console({ stdout: process.stderr, stderr: process.stderr });
+  } catch (e) {
+    return null;
+  }
+  let methods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+  let originals = {};
+  for (let ii = 0; ii < methods.length; ++ii) {
+    let m = methods[ii];
+    if (typeof console[m] === "function" && typeof stderrConsole[m] === "function") {
+      originals[m] = console[m];
+      console[m] = stderrConsole[m].bind(stderrConsole);
+    }
+  }
+  let origWrite = process.stdout.write;
+  process.stdout.write = function(chunk, encoding, callback) {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    return process.stderr.write(chunk, encoding, callback);
+  };
+  // The fd-1 redirect (see the header comment): rewrite an fd-1
+  // first argument to fd 2 in fs.writeSync / fs.write for the run;
+  // any other fd passes through untouched. Written with an
+  // arguments loop, not rest/spread — the browser bundle is
+  // transpiled by buble and src/ stays ES2015-conservative.
+  let fsModule = null;
+  if (typeof require === "function") {
+    try {
+      fsModule = require("node:fs");
+    } catch (e) {
+      fsModule = null;
+    }
+  }
+  let origFsWriteSync = null;
+  let origFsWrite = null;
+  if (
+    fsModule &&
+    typeof fsModule.writeSync === "function" &&
+    typeof fsModule.write === "function"
+  ) {
+    origFsWriteSync = fsModule.writeSync;
+    origFsWrite = fsModule.write;
+    fsModule.writeSync = function(fd) {
+      let args = [fd === 1 ? 2 : fd];
+      for (let ai = 1; ai < arguments.length; ++ai) args.push(arguments[ai]);
+      return origFsWriteSync.apply(this, args);
+    };
+    fsModule.write = function(fd) {
+      let args = [fd === 1 ? 2 : fd];
+      for (let ai = 1; ai < arguments.length; ++ai) args.push(arguments[ai]);
+      return origFsWrite.apply(this, args);
+    };
+  }
+  return function restore() {
+    for (let ii = 0; ii < methods.length; ++ii) {
+      let m = methods[ii];
+      if (originals[m]) console[m] = originals[m];
+    }
+    process.stdout.write = origWrite;
+    if (origFsWriteSync) fsModule.writeSync = origFsWriteSync;
+    if (origFsWrite) fsModule.write = origFsWrite;
+  };
+}
+
+// Run a synchronous traced program with its stdout pointed at
+// stderr, restoring everything when it returns or throws. The sync
+// counterpart of withProgramOutputOnStderrAsync below; used by the
+// sync library entry points (analyzeTrace, scanTrace, trace).
+function withProgramOutputOnStderr(fn) {
+  let restore = swapProgramOutputToStderr();
+  if (!restore) return fn();
+  try {
+    return fn();
+  } finally {
+    restore();
+  }
+}
+
+// Run an async traced program with its stdout pointed at stderr,
+// and restore everything when it settles — on success and on
+// rejection alike. Used by the async library entry points
+// (analyzeTraceAsync, scanTraceAsync, traceAsync).
+function withProgramOutputOnStderrAsync(fn) {
+  let restore = swapProgramOutputToStderr();
+  if (!restore) return fn();
+  let out;
+  try {
+    out = fn();
+  } catch (e) {
+    restore();
+    throw e;
+  }
+  return Promise.resolve(out).then(
+    function(value) { restore(); return value; },
+    function(err) { restore(); throw err; }
+  );
+}
+
 // Turn one RuntimeEvent into a plain, JSON-safe object:
 // { type: "event", event: "FUNCTION_CALL", category: "CALL",
 //   trigger: "before", hash, indent, ...event fields }.
@@ -8148,7 +8365,11 @@ function eventToJSON(event, trigger) {
   for (let ii = 0; ii < TRACE_EVENT_FIELDS.length; ++ii) {
     let field = TRACE_EVENT_FIELDS[ii];
     if (event[field] !== void 0 && event[field] !== null) {
-      line[field] = safeValue(event[field], 3, new Set());
+      // `this` is the Iroh instance eventToJSON was called on (it is a
+      // prototype method): pass it as the owner so the instance itself
+      // serializes as "[Iroh]" instead of its mutable state. Called
+      // unbound, `this` is undefined and the shape is unchanged.
+      line[field] = safeValue(event[field], 3, new Set(), this);
     }
   }
   return line;
@@ -8163,7 +8384,9 @@ var _utils = /*#__PURE__*/Object.freeze({
   resetPatchCounters: resetPatchCounters,
   safeValue: safeValue,
   uBranchHash: uBranchHash,
-  uid: uid
+  uid: uid,
+  withProgramOutputOnStderr: withProgramOutputOnStderr,
+  withProgramOutputOnStderrAsync: withProgramOutputOnStderrAsync
 });
 
 // AST walker module for ESTree compatible trees
@@ -8538,6 +8761,7 @@ function isStatement(type) {
     type === "ExpressionStatement" ||
     type === "ForInStatement" ||
     type === "ForStatement" ||
+    type === "ForOfStatement" ||
     type === "IfStatement" ||
     type === "LabeledStatement" ||
     type === "ReturnStatement" ||
@@ -9048,7 +9272,7 @@ STAGE1.FunctionDeclaration = function(node, patcher) {
   if (node.magic) {
     patcher.pushScope(node);
     // just walk
-    patcher.walk(node.id, patcher, patcher.stage);
+    if (node.id !== null) patcher.walk(node.id, patcher, patcher.stage);
     node.params.map((param) => { patcher.walk(param, patcher, patcher.stage); });
     patcher.walk(node.body, patcher, patcher.stage);
     patcher.popScope();
@@ -9056,7 +9280,22 @@ STAGE1.FunctionDeclaration = function(node, patcher) {
   }
   node.magic = true;
   patcher.pushScope(node);
-  let name = node.id.name;
+  // Anonymous default exports (`export default function() {}`) have
+  // no id: give them a synthetic one, the same way FunctionExpression
+  // does, so the patcher never reads `node.id.name` of null. The
+  // export still binds the function as the default; only its recorded
+  // name is synthetic. The uid is consumed only for the anonymous
+  // case, so named declarations keep their exact generated names.
+  let name;
+  if (node.id === null) {
+    name = "$$ANON_" + uid();
+    node.id = {
+      magic: true,
+      type: "Identifier",
+      name: name
+    };
+  }
+  name = node.id.name;
   patcher.symbols[name] = cloneNode(node);
   patcher.walk(node.id, patcher, patcher.stage);
   node.params.map((param) => { patcher.walk(param, patcher, patcher.stage); });
@@ -9144,6 +9383,21 @@ STAGE1.CallExpression = function(node, patcher) {
     });
     return;
   }
+  // A constructor `super(...)` call is stage5's job (it records the
+  // super index on the enclosing function and rewrites the arguments
+  // through DEBUG_SUPER). Stage1 must not rewrite it: resolveCallee
+  // would return the bare `super` node as the call object, and bare
+  // `super` as an argument is a SyntaxError ("'super' keyword
+  // unexpected here"). Walk the arguments so nested expressions are
+  // still patched, but leave the call itself alone and do not set
+  // magic — stage5 needs magic false to claim it.
+  if (node.callee && node.callee.type === "Super") {
+    patcher.walk(node.callee, patcher, patcher.stage);
+    node.arguments.map((arg) => {
+      patcher.walk(arg, patcher, patcher.stage);
+    });
+    return;
+  }
   node.magic = true;
   patcher.walk(node.callee, patcher, patcher.stage);
   node.arguments.map((arg) => {
@@ -9156,6 +9410,18 @@ STAGE1.CallExpression = function(node, patcher) {
     node: cloneNode(node)
   };
   let callee = resolveCallee(node.callee);
+  // A `super.m(...)` call: `super` is not a value and cannot be passed
+  // bare as the call object (SyntaxError, same as above). The receiver
+  // of a super call is `this`, and the callable is the member
+  // expression itself — `super.m` as an argument is a valid
+  // SuperProperty read. DEBUG_FUNCTION_CALL treats a function `call`
+  // argument as the callee and applies it to `object`, which is the
+  // same shape the private-method branch below already uses.
+  let isSuperCall = node.callee.type === "MemberExpression" &&
+    node.callee.object.type === "Super";
+  if (isSuperCall) {
+    callee = parseExpression("this");
+  }
   let call = {
     magic: true,
     type: "CallExpression",
@@ -9170,6 +9436,12 @@ STAGE1.CallExpression = function(node, patcher) {
       callee,
       (() => {
         if (node.callee.type === "MemberExpression") {
+          // super method call (`super.m()`): pass the member expression
+          // itself as the callee (see above) — `super.m` reads the
+          // parent method, and DEBUG_FUNCTION_CALL applies it to `this`.
+          if (node.callee.object.type === "Super") {
+            return node.callee;
+          }
           let property = node.callee.property;
           // identifier
           if (property.type === "Identifier") {
@@ -9326,6 +9598,414 @@ STAGE1.ContinueStatement = function(node, patcher) {
   }  node.magic = true;
 };
 
+// One DEBUG_VAR_DECLARE call: DECLARE(hash, "name").
+function varDeclareCall(patcher, hash, name) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_DECLARE")
+    },
+    arguments: [
+      parseExpression(hash),
+      {
+        magic: true,
+        type: "Literal",
+        value: name,
+        raw: `"${name}"`
+      }
+    ]
+  };
+}
+
+// One DEBUG_VAR_INIT call: INIT(ihash, DECLARE(...), value).
+function varInitCall(patcher, ihash, declareCall, value) {
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "Identifier",
+      name: patcher.instance.getLink("DEBUG_VAR_INIT")
+    },
+    arguments: [
+      parseExpression(ihash),
+      declareCall,
+      value
+    ]
+  };
+}
+
+// One DECLARE+INIT pair per destructured loop binding, as
+// ExpressionStatements to run at the top of each iteration. The
+// language already destructures the iteration value into the
+// bindings, so each INIT's value is just the bound identifier — no
+// temp, no member reads. Callers wrap these around the original
+// body in a fresh block (rather than unshifting them into it) so a
+// body block that redeclares a bound name (`{ let a = …; }`) does
+// not put the INIT read in that declaration's TDZ.
+function loopDestructuringInits(patcher, ihash, declClone, bindings) {
+  let stmts = [];
+  for (let bi = 0; bi < bindings.length; ++bi) {
+    let binding = bindings[bi];
+    let bhash = uBranchHash();
+    patcher.nodes[bhash] = {
+      hash: bhash,
+      node: declClone
+    };
+    let declare = varDeclareCall(patcher, bhash, binding.name);
+    let value = {
+      magic: true,
+      type: "Identifier",
+      name: binding.name
+    };
+    stmts.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: varInitCall(patcher, ihash, declare, value)
+    });
+  }
+  return stmts;
+}
+
+// If a computed pattern key should be evaluated once into a temp
+// for this declaration, return the temp Identifier for it (the
+// caller evaluates the registered key expressions once, as extra
+// arguments of the declaration IIFE — see VariableDeclaration);
+// otherwise return the key unchanged. Literal keys have no side
+// effects and are never temped. The same key node always maps to
+// the same temp, so a key shared by a binding's member step and an
+// object rest's exclusion list is still evaluated only once.
+// `keyTemps` is { list: [{ name, key }], byNode: Map } or null
+// (loop heads pass null: their bindings read the bound identifier
+// directly and never build value expressions from the steps).
+function tempifyPatternKey(key, computed, keyTemps) {
+  if (!computed || !keyTemps || key.type === "Literal") return key;
+  if (keyTemps.byNode.has(key)) return keyTemps.byNode.get(key);
+  let name = "$$irohKey" + uid();
+  let ident = { magic: true, type: "Identifier", name: name };
+  keyTemps.byNode.set(key, ident);
+  keyTemps.list.push({ name: name, key: key });
+  return ident;
+}
+
+// Collect the identifiers bound by a destructuring pattern. `base`
+// is the member steps from the destructured value to the value this
+// pattern destructures. Each entry is
+// { name, steps, guards, rest, index }:
+// - steps: [{ key, computed }] member steps from the temp holding
+//   the whole init value (`{a: {b}}` gives b the steps [a, b]).
+// - guards: [{ value, after }] — one per AssignmentPattern default
+//   wrapping the binding, outermost last. The value is the
+//   base-so-far with the default substituted when — and only
+//   when — it is `undefined` once `after` steps have been applied
+//   (see patternBaseValue for the guard's shape), then the
+//   remaining steps apply on top, so nested defaults
+//   (`{a: {b = 2} = {}}`) each guard their own level instead of
+//   the outer default overwriting the inner one (the round-3.1
+//   follow-up: a single fallback slot let the outer Assignment-
+//   Pattern clobber the inner, and the reported VAR_INIT value
+//   came out as the outer default — or undefined — instead of
+//   the value the binding actually received).
+// - rest: "array" (`...r` in an ArrayPattern, value `base.slice(i)`)
+//   or "object" (`...r` in an ObjectPattern, value a copy of `base`
+//   with the sibling keys deleted — see objectRestValue). An object
+//   rest binding also carries `excluded`, the sibling keys at its
+//   level as [{ key, computed }] (the key, not the bound name:
+//   `{a: b, ...r}` excludes `a`).
+function collectPatternBindings(pattern, base, out, keyTemps) {
+  if (pattern.type === "Identifier") {
+    out.push({ name: pattern.name, steps: base, guards: [], rest: null, index: 0 });
+    return;
+  }
+  if (pattern.type === "AssignmentPattern") {
+    let before = out.length;
+    collectPatternBindings(pattern.left, base, out, keyTemps);
+    for (let ii = before; ii < out.length; ++ii) {
+      out[ii].guards.push({ value: pattern.right, after: base.length });
+    }
+    return;
+  }
+  if (pattern.type === "ObjectPattern") {
+    for (let ii = 0; ii < pattern.properties.length; ++ii) {
+      let prop = pattern.properties[ii];
+      if (prop.type === "RestElement") {
+        if (prop.argument.type === "Identifier") {
+          // Sibling keys the rest value must exclude: every other
+          // property's key at this level.
+          let excluded = [];
+          for (let jj = 0; jj < pattern.properties.length; ++jj) {
+            let sibling = pattern.properties[jj];
+            if (sibling.type === "RestElement") continue;
+            let computed = !!sibling.computed || sibling.key.type !== "Identifier";
+            excluded.push({ key: tempifyPatternKey(sibling.key, computed, keyTemps), computed: computed });
+          }
+          out.push({ name: prop.argument.name, steps: base, guards: [], rest: "object", index: 0, excluded: excluded });
+        } else {
+          collectPatternBindings(prop.argument, base, out, keyTemps);
+        }
+        continue;
+      }
+      // A Literal key (`{"a-b": v}`) or a computed key needs a
+      // computed member access; a plain Identifier key is a dot read.
+      let computed = !!prop.computed || prop.key.type !== "Identifier";
+      collectPatternBindings(prop.value, base.concat([{ key: tempifyPatternKey(prop.key, computed, keyTemps), computed: computed }]), out, keyTemps);
+    }
+    return;
+  }
+  if (pattern.type === "ArrayPattern") {
+    for (let ii = 0; ii < pattern.elements.length; ++ii) {
+      let el = pattern.elements[ii];
+      if (el === null) continue; // hole
+      if (el.type === "RestElement") {
+        if (el.argument.type === "Identifier") {
+          out.push({ name: el.argument.name, steps: base, guards: [], rest: "array", index: ii });
+        } else {
+          collectPatternBindings(el.argument, base, out, keyTemps);
+        }
+        continue;
+      }
+      collectPatternBindings(el, base.concat([{
+        key: { magic: true, type: "Literal", value: ii },
+        computed: true
+      }]), out, keyTemps);
+    }
+    return;
+  }
+}
+
+// The value expression for one collected binding, read off the temp
+// identifier `tmp` holding the whole init value: `tmp` plus the
+// member steps, with each AssignmentPattern default (binding.guards)
+// applied at the level it guards — a guard with `after: k` wraps
+// the expression once k steps have been read, and a guard with
+// `after: 0` wraps the whole value, as before.
+//
+// A guard substitutes its default ONLY when the value it guards is
+// `undefined`: that is when a JS destructuring default fires. The
+// guard used to be a `??` wrap, but `??` also fires on `null`, so
+// `let {a = 1} = {a: null}` reported VAR_INIT 1 while the program
+// bound `null` (Live Test #1 defect D2). The guard is now an IIFE
+// in the objectRestValue idiom — ((v) => v === void 0 ? def : v)
+// (expr) — so the guarded expression is still evaluated exactly
+// once, the comparison is against `void 0` (immune to a user
+// binding named `undefined`), and the default expression is only
+// evaluated when it is actually taken.
+function patternBaseValue(tmp, binding) {
+  let expr = {
+    magic: true,
+    type: "Identifier",
+    name: tmp
+  };
+  let guards = binding.guards || [];
+  let applyGuards = function(count) {
+    for (let gi = 0; gi < guards.length; ++gi) {
+      if (guards[gi].after === count) {
+        let guardParam = "$$irohGuard" + uid();
+        // A fresh node per slot (params / test / alternate): the
+        // tree walkers treat each node object as one tree position.
+        let guardIdent = function() {
+          return {
+            magic: true,
+            type: "Identifier",
+            name: guardParam
+          };
+        };
+        expr = {
+          magic: true,
+          type: "CallExpression",
+          callee: {
+            magic: true,
+            type: "ArrowFunctionExpression",
+            id: null,
+            params: [guardIdent()],
+            body: {
+              magic: true,
+              type: "ConditionalExpression",
+              test: {
+                magic: true,
+                type: "BinaryExpression",
+                operator: "===",
+                left: guardIdent(),
+                right: {
+                  magic: true,
+                  type: "UnaryExpression",
+                  operator: "void",
+                  prefix: true,
+                  argument: {
+                    magic: true,
+                    type: "Literal",
+                    value: 0,
+                    raw: "0"
+                  }
+                }
+              },
+              consequent: guards[gi].value,
+              alternate: guardIdent()
+            },
+            generator: false,
+            async: false,
+            expression: true
+          },
+          arguments: [expr]
+        };
+      }
+    }
+  };
+  for (let ii = 0; ii < binding.steps.length; ++ii) {
+    let step = binding.steps[ii];
+    expr = {
+      magic: true,
+      type: "MemberExpression",
+      object: expr,
+      property: step.key,
+      computed: step.computed
+    };
+    applyGuards(ii + 1);
+  }
+  applyGuards(0);
+  return expr;
+}
+
+// Value expression for an object-rest binding (`...rest`): a copy
+// of the destructured object with the sibling keys removed, built
+// as an IIFE over the base value so the source object is read once:
+// ((o) => { var r = {...o}; delete r.k; ...; return r; })(base).
+// Spread copies own enumerable string and symbol keys, like rest
+// itself; the keys are deleted off the fresh copy, so deleting
+// always succeeds. Computed sibling keys arrive here as the shared
+// per-declaration temps (see tempifyPatternKey), so the `delete`
+// reads a temp instead of evaluating the key a second time. One
+// known gap vs the real destructuring remains: a throwing getter
+// on an excluded key is read by the spread where the real
+// destructuring never reads it — only matters for programs whose
+// getters have side effects.
+function objectRestValue(tmp, binding) {
+  let base = patternBaseValue(tmp, binding);
+  let src = "$$irohRestSrc" + uid();
+  let dst = "$$irohRestDst" + uid();
+  let body = [{
+    magic: true,
+    type: "VariableDeclaration",
+    kind: "var",
+    declarations: [{
+      magic: true,
+      type: "VariableDeclarator",
+      id: {
+        magic: true,
+        type: "Identifier",
+        name: dst
+      },
+      init: {
+        magic: true,
+        type: "ObjectExpression",
+        properties: [{
+          magic: true,
+          type: "SpreadElement",
+          argument: {
+            magic: true,
+            type: "Identifier",
+            name: src
+          }
+        }]
+      }
+    }]
+  }];
+  let excluded = binding.excluded || [];
+  for (let ii = 0; ii < excluded.length; ++ii) {
+    // Clone the key out of the user AST and magic the whole clone:
+    // a raw Identifier key would be re-instrumented by later stages.
+    let key = cloneNode(excluded[ii].key);
+    deepMagicPatch(key);
+    body.push({
+      magic: true,
+      type: "ExpressionStatement",
+      expression: {
+        magic: true,
+        type: "UnaryExpression",
+        operator: "delete",
+        prefix: true,
+        argument: {
+          magic: true,
+          type: "MemberExpression",
+          object: {
+            magic: true,
+            type: "Identifier",
+            name: dst
+          },
+          property: key,
+          computed: excluded[ii].computed
+        }
+      }
+    });
+  }
+  body.push({
+    magic: true,
+    type: "ReturnStatement",
+    argument: {
+      magic: true,
+      type: "Identifier",
+      name: dst
+    }
+  });
+  return {
+    magic: true,
+    type: "CallExpression",
+    callee: {
+      magic: true,
+      type: "ArrowFunctionExpression",
+      id: null,
+      params: [{
+        magic: true,
+        type: "Identifier",
+        name: src
+      }],
+      body: {
+        magic: true,
+        type: "BlockStatement",
+        body: body
+      },
+      generator: false,
+      async: false,
+      expression: false
+    },
+    arguments: [base]
+  };
+}
+
+// The value expression for one collected binding. An object-rest
+// binding now gets one too (objectRestValue), so its DECLARE is
+// followed by a VAR_INIT like every other binding.
+function patternBindingValue(tmp, binding) {
+  if (binding.rest === "object") return objectRestValue(tmp, binding);
+  let expr = patternBaseValue(tmp, binding);
+  if (binding.rest === "array") {
+    expr = {
+      magic: true,
+      type: "CallExpression",
+      callee: {
+        magic: true,
+        type: "MemberExpression",
+        object: expr,
+        property: {
+          magic: true,
+          type: "Identifier",
+          name: "slice"
+        },
+        computed: false
+      },
+      arguments: [{
+        magic: true,
+        type: "Literal",
+        value: binding.index
+      }]
+    };
+  }
+  return expr;
+}
+
 STAGE1.VariableDeclaration = function(node, patcher) {
   if (node.magic) return;
   let ihash = uBranchHash();
@@ -9347,6 +10027,87 @@ STAGE1.VariableDeclaration = function(node, patcher) {
     if (decl.magic) continue;
     let init = decl.init;
     decl.magic = true;
+    // Destructuring declarations (`let {a} = {...}`, `const [x] = [...]`):
+    // decl.id is a pattern, not an Identifier, so decl.id.name is
+    // undefined and the old code emitted one VAR_DECLARE/VAR_INIT
+    // named "undefined" carrying the whole RHS as its value. Emit one
+    // pair per bound identifier instead, with the extracted value.
+    // The RHS is evaluated exactly once: it is passed as the argument
+    // of an arrow IIFE whose parameter holds it, and each binding's
+    // INIT reads its member off that parameter. The IIFE returns the
+    // parameter, so the declaration still destructures the RHS value.
+    // (A `for (let {a} of …)` / `for (let {a} in …)` declarator has
+    // no init to wrap, so it is handled separately in the loop
+    // handlers below; `let {} = x` binds nothing and is left
+    // unwrapped.)
+    if ((decl.id.type === "ObjectPattern" || decl.id.type === "ArrayPattern") && init !== null) {
+      let bindings = [];
+      // Computed pattern keys are registered as temps so each is
+      // evaluated exactly once — as an extra IIFE argument below —
+      // and shared by every synthetic reader (the binding's own
+      // member step and any object rest's exclusion delete).
+      let keyTemps = { list: [], byNode: new Map() };
+      collectPatternBindings(decl.id, [], bindings, keyTemps);
+      if (bindings.length === 0) continue;
+      let tmp = "$$irohDestr" + uid();
+      let seq = [];
+      for (let bi = 0; bi < bindings.length; ++bi) {
+        let binding = bindings[bi];
+        let bhash = uBranchHash();
+        patcher.nodes[bhash] = {
+          hash: bhash,
+          node: declClone
+        };
+        let declare = varDeclareCall(patcher, bhash, binding.name);
+        let value = patternBindingValue(tmp, binding);
+        seq.push(varInitCall(patcher, ihash, declare, value));
+      }
+      seq.push({
+        magic: true,
+        type: "Identifier",
+        name: tmp
+      });
+      let iifeParams = [{
+        magic: true,
+        type: "Identifier",
+        name: tmp
+      }];
+      let iifeArgs = [init];
+      for (let ki = 0; ki < keyTemps.list.length; ++ki) {
+        iifeParams.push({
+          magic: true,
+          type: "Identifier",
+          name: keyTemps.list[ki].name
+        });
+        // Clone the key out of the user AST and magic the whole
+        // clone: the synthetic copy is evaluated for its value
+        // only and must not be re-instrumented by later stages
+        // (the same treatment objectRestValue gives its keys).
+        let keyClone = cloneNode(keyTemps.list[ki].key);
+        deepMagicPatch(keyClone);
+        iifeArgs.push(keyClone);
+      }
+      decl.init = {
+        magic: true,
+        type: "CallExpression",
+        callee: {
+          magic: true,
+          type: "ArrowFunctionExpression",
+          id: null,
+          params: iifeParams,
+          body: {
+            magic: true,
+            type: "SequenceExpression",
+            expressions: seq
+          },
+          generator: false,
+          async: false,
+          expression: true
+        },
+        arguments: iifeArgs
+      };
+      continue;
+    }
     let dhash = uBranchHash();
     // create node link
     patcher.nodes[dhash] = {
@@ -9466,6 +10227,19 @@ STAGE1.ObjectExpression = function(node, patcher) {
 
 STAGE1.MemberExpression = function(node, patcher) {
   if (node.magic) {
+    patcher.walk(node.object, patcher, patcher.stage);
+    patcher.walk(node.property, patcher, patcher.stage);
+    return;
+  }
+  // `super` is not a value: it is only legal as `super.prop` /
+  // `super[expr]`. Decomposing a super member into
+  // `DEBUG_MEMBER_EXPR(hash, super, "m").m` passes bare `super` as an
+  // argument, which is a SyntaxError. Leave super members native —
+  // no MEMBER event fires for the read, and a `super.m()` call is
+  // handled by the CallExpression handler instead (receiver `this`,
+  // callable the member itself). Same class of problem as the
+  // PrivateIdentifier case below.
+  if (node.object.type === "Super") {
     patcher.walk(node.object, patcher, patcher.stage);
     patcher.walk(node.property, patcher, patcher.stage);
     return;
@@ -9758,22 +10532,88 @@ STAGE1.ForStatement = function(node, patcher) {
   patcher.popScope();
 };
 
+// Destructured loop-head bindings (`for (let {a} of …)`,
+// `for (let [x] in …)`): the loop head is marked magic in the
+// handlers below and never reaches VariableDeclaration, so without
+// this no VAR_DECLARE fires at all — not even the Fix C path, which
+// needs an init to wrap. Collect the bindings first (before the
+// head is marked magic, so the node links are clean); the caller
+// emits one DECLARE+INIT per binding per iteration around the
+// body. Returns null when the head binds no pattern identifiers.
+// An assignment-pattern head (`for ({a} of …)`, no declaration)
+// collects the same way: the language still destructures each
+// iteration value into the bindings before the body runs, so the
+// per-iteration DECLARE+INIT (whose value is the bound identifier)
+// applies unchanged. Without this the assignment head ran in
+// silence — the bindings changed every iteration and no VAR event
+// said so.
+function loopHeadBindings(node, patcher) {
+  let left = node.left;
+  let pattern = null;
+  let declClone = null;
+  if (left && left.type === "VariableDeclaration" && left.declarations.length === 1) {
+    let decl = left.declarations[0];
+    if (decl.id.type !== "ObjectPattern" && decl.id.type !== "ArrayPattern") return null;
+    pattern = decl.id;
+    declClone = cloneNode(decl);
+  } else if (left && (left.type === "ObjectPattern" || left.type === "ArrayPattern")) {
+    pattern = left;
+    declClone = cloneNode(left);
+  } else {
+    return null;
+  }
+  let found = [];
+  collectPatternBindings(pattern, [], found);
+  if (found.length === 0) return null;
+  let ihash = uBranchHash();
+  patcher.nodes[ihash] = {
+    hash: ihash,
+    node: cloneNode(left)
+  };
+  return { bindings: found, ihash: ihash, declClone: declClone };
+}
+
+// Wrap a loop body with the per-iteration DECLARE+INIT statements
+// for a destructured head collected by loopHeadBindings. A bare
+// function declaration as the loop body cannot be wrapped in a
+// block without changing its scoping (Annex B), so that corner
+// keeps the old behaviour — no VAR events — instead of silently
+// changing what the program means.
+function wrapLoopBodyWithInits(node, patcher, head) {
+  if (head === null) return;
+  if (node.body.type === "FunctionDeclaration") return;
+  let stmts = loopDestructuringInits(patcher, head.ihash, head.declClone, head.bindings);
+  stmts.push(node.body);
+  node.body = {
+    magic: true,
+    type: "BlockStatement",
+    body: stmts
+  };
+}
+
 STAGE1.ForInStatement = function(node, patcher) {
+  // Same destructuring handling as for-of (round 3.1 follow-up:
+  // for-in heads were walked past in silence, so
+  // `for (let {a} in …)` emitted no VAR events at all).
+  let head = loopHeadBindings(node, patcher);
   node.left.magic = true;
   patcher.pushScope(node);
   patcher.walk(node.left, patcher, patcher.stage);
   patcher.walk(node.right, patcher, patcher.stage);
   patcher.walk(node.body, patcher, patcher.stage);
   patcher.popScope();
+  wrapLoopBodyWithInits(node, patcher, head);
 };
 
 STAGE1.ForOfStatement = function(node, patcher) {
+  let head = loopHeadBindings(node, patcher);
   node.left.magic = true;
   patcher.pushScope(node);
   patcher.walk(node.left, patcher, patcher.stage);
   patcher.walk(node.right, patcher, patcher.stage);
   patcher.walk(node.body, patcher, patcher.stage);
   patcher.popScope();
+  wrapLoopBodyWithInits(node, patcher, head);
 };
 
 STAGE1.WhileStatement = function(node, patcher) {
@@ -9992,7 +10832,11 @@ STAGE3.BlockStatement = function(node, patcher) {
 STAGE3.CatchClause = function(node, patcher) {
   if (node.magic) return;
   patcher.pushScope(node);
-  patcher.walk(node.param, patcher, patcher.stage);
+  // Optional catch binding (`catch {}`) has no param: walk it only
+  // when it exists, or the walker reads `.type` of null and the whole
+  // trace throws. The catch body is unaffected — there is simply no
+  // binding to declare.
+  if (node.param !== null) patcher.walk(node.param, patcher, patcher.stage);
   patcher.walk(node.body, patcher, patcher.stage);
 
   let hash = uBranchHash();
@@ -10015,7 +10859,18 @@ STAGE3.CatchClause = function(node, patcher) {
 STAGE3.FinalClause = function(node, patcher) {
   if (node.magic) return;
   patcher.pushScope(node);
-  patcher.walk(node, patcher, patcher.stage);
+  // No walk here: the finalizer was already walked as part of the
+  // enclosing try — STAGE3.BlockStatement calls patcher.walk(child)
+  // on the whole try before calling FinalClause, and acorn-walk's
+  // base TryStatement visitor descends into the finalizer, so its
+  // inner try/switch/catch statements are already instrumented.
+  // Walking it again spliced a second ENTER/LEAVE pair around every
+  // inner try/switch and a second pair into every inner catch
+  // (a try/catch in finally gave TRY_ENTER 3 instead of 2 and
+  // CATCH_ENTER 2 instead of 1; a lone switch in finally gave
+  // SWITCH_ENTER 2 instead of 1). FinalClause is only ever called
+  // from that BlockStatement path, so dropping the walk loses no
+  // instrumentation.
 
   let hash = uBranchHash();
   // create node link
@@ -10901,7 +11756,7 @@ Patcher.prototype.applyPatches = function(ast) {
 //     because `#m` cannot be named outside the class body.
 //
 // How the apply works: the decorator invocation reuses the existing
-// DEBUG_FUNCTION_CALL link (`$$STx1.$N(hash, null, dec, null,
+// DEBUG_FUNCTION_CALL link (`$$STx<n>.$N(hash, null, dec, null,
 // [value, context])`), so the call fires a normal FUNCTION_CALL
 // before/after pair for the decorator, with the right frame and
 // try/catch behaviour, and no new instruction type is needed. The
@@ -10945,7 +11800,7 @@ function lit(value) {
   return { type: "Literal", value: value };
 }
 
-// A magic call to a stage debug link: $$STx1.$N(...args).
+// A magic call to a stage debug link: $$STx<n>.$N(...args).
 function linkCall(patcher, linkName, args) {
   return magic({
     type: "CallExpression",
@@ -11530,8 +12385,14 @@ function desugarDecorators(ast, patcher) {
       // keep their old path (a private key cannot be a computed
       // sequence): their decorator expressions still evaluate in
       // the private static block, in phase 2.
+      // An UNDECORATED accessor with a computed key takes the same
+      // path (with no decorator expressions in the sequence): its
+      // desugar builds a get/set pair, and without the temp the key
+      // expression was cloned into both elements and evaluated
+      // twice — once per element — where the spec evaluates a
+      // computed key once.
       let keyTemp = null;
-      if (!isPrivate && el.decorators.length > 0) {
+      if (!isPrivate && (el.decorators.length > 0 || (kind === "accessor" && computed))) {
         keyTemp = temp();
         let seqExprs = [];
         if (computed) {
@@ -11680,11 +12541,12 @@ function desugarDecorators(ast, patcher) {
       // a decorated public element — it evaluates the key and the
       // decorator expressions once, in phase 1, in definition
       // order); the setter reads the key temp the sequence
-      // assigned. For an undecorated element the key is cloned
-      // (a plain name has no side effects). A key sequence is
-      // always computed (it needs brackets), even for a plain
-      // name — without them astring would emit `get (seq)()`,
-      // which is a syntax error.
+      // assigned. An undecorated accessor with a computed key has
+      // a key temp too (see the sequence construction above); only
+      // a plain undecorated key is cloned (a plain name has no
+      // side effects). A key sequence is always computed (it needs
+      // brackets), even for a plain name — without them astring
+      // would emit `get (seq)()`, which is a syntax error.
       let getterKey = el.key;
       let setterKey;
       let accComputed;
@@ -13695,6 +14557,20 @@ var _debug = /*#__PURE__*/Object.freeze({
   DEBUG_VAR_INIT: DEBUG_VAR_INIT
 });
 
+// Stage-key sequence: never reset. The key is both the generated
+// script's stage variable (`const $$STx<n> = Iroh.stages["$$STx<n>"]`,
+// see src/patches/stage1.js) and the key under which the Stage
+// registers in Iroh.stages (src/index.js), so two live Stages must
+// never share one. uid() cannot serve: resetPatchCounters() restores
+// it per patch run, for byte-stable event hashes, so every Stage got
+// `$$STx1` — and the second of two concurrent traceModule() calls
+// overwrote the first in Iroh.stages, so both modules dispatched to
+// the second stage (first trace: 0 events, second: both traces'
+// events). This counter is separate and monotonic, mirroring
+// tracedModuleSeq in src/setup.js. It lives here, not in utils.js,
+// so it is not extended onto the Iroh prototype.
+let stageKeySeq = 1;
+
 class Stage {
   constructor(input, opt = {}) {
     // validate
@@ -13703,7 +14579,7 @@ class Stage {
     }
     this.input = input;
     // unique session key
-    this.key = `$$STx${uid()}`;
+    this.key = `$$STx${stageKeySeq++}`;
     this.links = {};
     this.nodes = null;
     this.symbols = null;
@@ -13757,6 +14633,20 @@ Stage.prototype.addListener = function(category) {
   let listener = new RuntimeListener(category);
   this.listeners[category].push(listener);
   return listener;
+};
+
+// Detach every listener this Stage holds, so the listener callbacks —
+// which close over the recorded events — become unreachable. A Stage
+// is only needed while its program runs; after the run the caller
+// holds the events it wants. Called by releaseTraceRun in
+// src/setup.js (1.1.1: before that, every Stage stayed registered in
+// Iroh.stages forever and the closures kept the whole trace alive,
+// ~137 bytes/event, unbounded in a long-lived process). Idempotent.
+Stage.prototype.release = function() {
+  for (let key in this.listeners) {
+    if (!this.listeners.hasOwnProperty(key)) continue;
+    this.listeners[key].length = 0;
+  }
 };
 
 Stage.prototype.generateListeners = function() {
@@ -14147,6 +15037,19 @@ function createTraceRun(iroh, code, options) {
   // inside the DEBUG call, after the line is recorded, so mutating the
   // raw event changes the running program.
   let rawOnEvent = options.rawOnEvent;
+  // 1.1.1 (M4): an opt-in cap on recorded events. No timeout exists by
+  // design, so this is the patch answer to a runaway: once the cap is
+  // passed the listener throws, the run stops, and the error carries
+  // the partial events (same shape as the director's stop). A program
+  // that catches every thrown value can defeat the stop the same way
+  // it defeats a director stop — the next event throws again, so it
+  // cannot make progress past an instrumented point without catching.
+  let maxEvents = options.maxEvents;
+  if (maxEvents !== void 0 && maxEvents !== null) {
+    if (typeof maxEvents !== "number" || maxEvents <= 0 || maxEvents !== Math.floor(maxEvents)) {
+      throw new Error("options.maxEvents must be a positive integer");
+    }
+  }
   // Indexed loops, not for...of: the browser bundle is transpiled by
   // buble, which cannot compile for...of.
   for (let ii = 0; ii < names.length; ++ii) {
@@ -14156,6 +15059,11 @@ function createTraceRun(iroh, code, options) {
       listener.on(trigger, (event) => {
         let line = iroh.eventToJSON(event, trigger);
         events.push(line);
+        if (maxEvents !== void 0 && maxEvents !== null && events.length > maxEvents) {
+          let err = new Error("Trace stopped: maxEvents (" + maxEvents + ") reached after " + events.length + " events");
+          err.maxEvents = maxEvents;
+          throw err;
+        }
         // The raw hook runs before onEvent: a director mutates the raw
         // event (and, through applyEntry, the line) so downstream
         // consumers — onEvent, the live analyzer, the recorded events —
@@ -14169,8 +15077,70 @@ function createTraceRun(iroh, code, options) {
   return { stage: stage, events: events };
 }
 
+// The CommonJS environment for one traced file (options.commonjs):
+// a real require anchored at the file — createRequire(filename), so
+// relative specifiers resolve against the file's own directory,
+// exactly as Node resolves them for the file itself — a fresh module
+// object, and the file's __filename/__dirname. The synchronous
+// builder uses this process's own require, which only the CommonJS
+// bundle has (the pattern utils.js and irohscript-bridge.js already
+// use for node: builtins): it returns null in the ESM and browser
+// bundles, and trace() reports that as a clear error pointing at
+// traceAsync(). The async builder loads the builtins through
+// nodeImport() instead, so it works in every Node bundle; it rejects
+// with a clear error outside Node.
+function buildCjsEnv(requireFn, pathFn, filename) {
+  let abs = pathFn.resolve(filename);
+  let moduleObj = { exports: {} };
+  return {
+    require: requireFn(abs),
+    module: moduleObj,
+    exports: moduleObj.exports,
+    filename: abs,
+    dirname: pathFn.dirname(abs),
+  };
+}
+
+function buildCjsEnvSync(filename) {
+  if (typeof require !== "function") return null;
+  try {
+    return buildCjsEnv(require("node:module").createRequire, require("node:path"), filename);
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildCjsEnvAsync(filename) {
+  return Promise.all([nodeImport$1("node:module"), nodeImport$1("node:path")]).then(
+    function(mods) {
+      return buildCjsEnv(mods[0].createRequire, mods[1], filename);
+    },
+    function(e) {
+      throw new Error(
+        "CommonJS tracing requires Node.js — the node:module builtin could not be loaded (" +
+        (e && e.message ? e.message : String(e)) + ")"
+      );
+    }
+  );
+}
+
+// options.commonjs without options.filename is a defined error, not
+// a ReferenceError from the first relative require and not a silent
+// fallback to some other anchor: relative require() calls resolve
+// against the traced file's own directory, so the trace needs the
+// file's real path.
+function requireCjsFilename(options, entryName) {
+  if (!options.filename || typeof options.filename !== "string") {
+    throw new Error(
+      entryName + " with options.commonjs requires options.filename: relative require() " +
+      "calls resolve against the traced file's own directory, so the trace needs the " +
+      "file's real path as their anchor"
+    );
+  }
+}
+
 // Compile a Stage's generated script into a runnable function. The
-// generated script starts with `const $$STx1 = Iroh.stages[...]` —
+// generated script starts with `const $$STx<n> = Iroh.stages[...]` —
 // it needs an `Iroh` binding in scope that is this instance. eval()
 // inside the library has no such binding (the class is named Iroh,
 // the instance is not), so run the script through a fresh Function
@@ -14191,7 +15161,8 @@ function createTraceRun(iroh, code, options) {
 // — which is the generated header, the first statement of the script
 // — via a function, because in a replacement string `$$` means a
 // literal `$`.
-function compileRunner(iroh, stage, allowAsync) {
+function compileRunner(iroh, stage, allowAsync, cjsEnv) {
+  if (cjsEnv) return compileCjsRunner(iroh, stage, allowAsync, cjsEnv);
   function rewriteHeader(script, name) {
     if (name === "Iroh") return script;
     return script.replace("Iroh.stages[", () => name + ".stages[");
@@ -14249,6 +15220,94 @@ function compileRunner(iroh, stage, allowAsync) {
   }
 }
 
+// The CommonJS variant of compileRunner (options.commonjs): the
+// generated script runs inside a Function whose parameters are the
+// five CommonJS bindings plus the Iroh instance — the same wrapper
+// shape Node itself wraps a CommonJS file in — and the caller
+// supplies the bindings from a buildCjsEnv*() environment. Three
+// deliberate differences from the plain script runner, each matching
+// Node's own CommonJS semantics:
+//   - no "use strict" prepend: Node runs a CommonJS file sloppy
+//     unless the file opts into strict mode itself, so the wrapper
+//     does not force it (the plain runner's strictness is the
+//     eval-based usage it mirrors, not Node's file semantics);
+//   - the completion value is module.exports, read after the body
+//     has run (for the async wrapper: after the body's awaits have
+//     settled, since the body sits inside the async IIFE) — a
+//     CommonJS program's result IS its exports, not its last
+//     expression value ($$frameValue is still computed, unused);
+//   - the wrapper is invoked with `this` set to module.exports,
+//     Node's top-level `this` for a CommonJS file (the async IIFE
+//     gets it through .call(module.exports)).
+// The Iroh-collision retries mirror compileRunner's: sync retries
+// under $$Iroh when the program declares its own Iroh; the async
+// wrapper always runs under $$Iroh (the TDZ reason in compileRunner's
+// comment applies unchanged — the header sits inside the IIFE) and
+// falls back to Iroh when the program declared $$Iroh itself. A
+// program declaring its own top-level `const require` (or module,
+// exports, __filename, __dirname) is a SyntaxError here exactly as
+// it is under Node's wrapper — that failure is faithful, not a gap.
+// The returned runner still takes just the Iroh instance, so every
+// existing caller (trace, traceAsync, the director, the synthesiser,
+// the translator's evidence run) invokes it the same way.
+function compileCjsRunner(iroh, stage, allowAsync, env) {
+  function rewriteHeader(script, name) {
+    if (name === "Iroh") return script;
+    return script.replace("Iroh.stages[", () => name + ".stages[");
+  }
+  function syncSource(name) {
+    return rewriteHeader(stage.script, name) + "\n; return module.exports;";
+  }
+  function asyncSource(name) {
+    return "return (async function() {\n" + rewriteHeader(stage.script, name) + "\n; return module.exports;\n}).call(module.exports);";
+  }
+  function build(name, source) {
+    return new Function("exports, require, module, __filename, __dirname, " + name, source);
+  }
+  let fn;
+  if (allowAsync) {
+    try {
+      fn = build("$$Iroh", asyncSource("$$Iroh"));
+    } catch (e) {
+      if (
+        e instanceof SyntaxError &&
+        e.message.indexOf("'$$Iroh' has already been declared") !== -1
+      ) {
+        fn = build("Iroh", asyncSource("Iroh"));
+      } else {
+        throw e;
+      }
+    }
+  } else {
+    try {
+      fn = build("Iroh", syncSource("Iroh"));
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+      let msg = e.message;
+      if (msg.indexOf("'Iroh' has already been declared") !== -1) {
+        fn = build("$$Iroh", syncSource("$$Iroh"));
+      } else if (msg.indexOf("may appear only with 'sourceType: module'") !== -1) {
+        throw new Error(
+          "This program uses import/export — trace it with Iroh.traceModule(); CommonJS mode runs scripts only"
+        );
+      } else {
+        throw e;
+      }
+    }
+  }
+  return function(irohInstance) {
+    return fn.call(
+      env.exports,
+      env.exports,
+      env.require,
+      env.module,
+      env.filename,
+      env.dirname,
+      irohInstance
+    );
+  };
+}
+
 // One-shot tracing — the modern SDK entry point. Runs `code` through a
 // Stage and returns { events, result }: `events` is the list of plain
 // event objects (same shape as the CLI's JSON lines — see
@@ -14260,26 +15319,80 @@ function compileRunner(iroh, stage, allowAsync) {
 //   stageOptions: passed to the Stage (ecmaVersion, allowHashBang,
 //           sourceType, allowAwaitOutsideFunction). sourceType
 //           "module" is rejected here — use traceModule().
+//   commonjs: run the program as CommonJS (Node only): the runner
+//           provides the five CommonJS bindings (exports, require,
+//           module, __filename, __dirname) with require anchored at
+//           `filename`, and the result is module.exports instead of
+//           the completion value. Requires `filename`. Opt-in only —
+//           without it, scripts run with no CommonJS bindings,
+//           exactly as before.
+//   filename: the traced file's real path. Required with commonjs;
+//           traceModule() also uses it as the base for relative
+//           imports.
 // A parse error throws before running; a runtime error throws with the
 // events that fired before it attached as error.events. Top-level
 // await and modules are rejected with a pointer at traceAsync() /
-// traceModule() instead of a bare SyntaxError.
+// traceModule() instead of a bare SyntaxError. The run itself goes
+// through withProgramOutputOnStderr: the traced program's prints
+// are redirected to stderr while it runs, so a library caller's
+// stdout stays theirs (item-6 extension — the analyze/scan entry
+// points got this guard first; the primitive was measured leaking
+// the same way).
 function trace(code, options) {
   options = options || {};
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
     throw new Error("Iroh.trace() cannot run modules — use Iroh.traceModule()");
   }
-  let run = createTraceRun(this, code, options);
-  let runner = compileRunner(this, run.stage, false);
+  // CommonJS mode is validated before anything runs: a missing
+  // filename is a defined error (requireCjsFilename), and the
+  // synchronous environment needs this process's own require — in
+  // the ESM and browser bundles there is none, so the error points
+  // at traceAsync(), which loads one asynchronously.
+  let cjsEnv = null;
+  if (options.commonjs) {
+    requireCjsFilename(options, "Iroh.trace()");
+    cjsEnv = buildCjsEnvSync(options.filename);
+    if (cjsEnv === null) {
+      throw new Error(
+        "Iroh.trace() cannot run CommonJS in this build: it has no synchronous require " +
+        "(the ESM and browser bundles) — use Iroh.traceAsync(), which loads one"
+      );
+    }
+  }
+  let iroh = this;
+  let run = createTraceRun(iroh, code, options);
+  let runner = compileRunner(iroh, run.stage, false, cjsEnv);
   let result;
   try {
-    result = runner(this);
+    result = withProgramOutputOnStderr(function() {
+      return runner(iroh);
+    });
   } catch (e) {
     attachTraceEvents(e, run.events);
+    releaseTraceRun(iroh, run);
     throw e;
   }
+  releaseTraceRun(iroh, run);
   return { events: run.events, result: result };
 }
+// Release a trace run's Stage after the run has settled: detach its
+// listeners and drop it from the Iroh stages registry. Before 1.1.1
+// every Stage stayed registered forever, and the listener closures
+// kept the whole recorded trace alive — ~137 bytes/event retained
+// after the caller dropped the result, unbounded in a long-lived
+// process tracing varied programs. The returned events array is the
+// same object the caller already holds, so output is unchanged; only
+// retention changes. Idempotent: safe to call twice (module runs
+// release in importTracedModule's cleanup and again in the director's
+// finish). A Stage is only needed while its program runs — the
+// generated script reads it through the registry during evaluation,
+// never after.
+function releaseTraceRun(iroh, run) {
+  if (!run || !run.stage) return;
+  if (typeof run.stage.release === "function") run.stage.release();
+  if (iroh && iroh.stages) delete iroh.stages[run.stage.key];
+}
+
 // Attach the events that fired before an error to the error itself, so
 // the trace of a failed program is not lost. Only objects can carry a
 // property — a program may throw a string, a number, or null, and in
@@ -14299,20 +15412,51 @@ function attachTraceEvents(err, events) {
 // the events so far on a thrown error. Exported as one plain object —
 // not as functions — so extend() in src/index.js, which only copies
 // functions, does not put them on the Iroh singleton.
-const runInternals = { createTraceRun, compileRunner, importTracedModule, attachTraceEvents };
+const runInternals = { createTraceRun, compileRunner, importTracedModule, attachTraceEvents, releaseTraceRun };
 
 // Async version of trace(): awaits the program's completion value before
 // returning, so events from async continuations (await, promises) are
 // included — and so top-level `await` in scripts works, via the async
 // wrapper in compileRunner. The returned `result` is the awaited value.
+// options.commonjs runs the program as CommonJS, as in trace() — the
+// result is then module.exports (awaited like any other value, so an
+// exported promise resolves) — except that the environment here is
+// built asynchronously, so CommonJS mode works in every Node bundle.
 // Written as a plain Promise chain (no async/await syntax) because the
 // browser bundle is transpiled by buble, which cannot compile async
-// functions.
+// functions. The run goes through withProgramOutputOnStderrAsync: the
+// traced program's prints are redirected to stderr from the first
+// step until the run settles — async continuations included — so a
+// library caller's stdout stays theirs (item-6 extension, same
+// treatment as the sync trace() above).
 function traceAsync(code, options) {
   options = options || {};
   if (options.stageOptions && options.stageOptions.sourceType === "module") {
     return Promise.reject(new Error("Iroh.traceAsync() cannot run modules — use Iroh.traceModule()"));
   }
+  // CommonJS mode (options.commonjs): the environment's require is
+  // loaded asynchronously (buildCjsEnvAsync), so it works in every
+  // Node bundle — unlike trace(), which needs the bundle's own
+  // synchronous require. A missing filename rejects, like every
+  // other failure-before-running in this entry point.
+  if (options.commonjs) {
+    let iroh = this;
+    try {
+      requireCjsFilename(options, "Iroh.traceAsync()");
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return buildCjsEnvAsync(options.filename).then(function(env) {
+      return traceAsyncRun(iroh, code, options, env);
+    });
+  }
+  return traceAsyncRun(this, code, options, null);
+}
+
+// The body of traceAsync(), with the CommonJS environment (or null)
+// already built. Split out so the async env load above does not
+// duplicate the run machinery.
+function traceAsyncRun(iroh, code, options, cjsEnv) {
   // Top-level await needs allowAwaitOutsideFunction at parse time.
   let stageOptions = Object.assign({}, options.stageOptions, {
     allowAwaitOutsideFunction: true,
@@ -14323,37 +15467,45 @@ function traceAsync(code, options) {
   // Reject instead.
   let run;
   try {
-    run = createTraceRun(this, code, Object.assign({}, options, {
+    run = createTraceRun(iroh, code, Object.assign({}, options, {
       stageOptions: stageOptions,
     }));
   } catch (e) {
     return Promise.reject(e);
   }
-  let runner = compileRunner(this, run.stage, true);
-  let result;
-  try {
-    result = runner(this);
-  } catch (e) {
-    attachTraceEvents(e, run.events);
-    throw e;
-  }
-  let out = { events: run.events, result: result };
-  if (result && typeof result.then === "function") {
-    return result.then(
-      (value) => {
-        out.result = value;
-        return out;
-      },
-      // Like the sync path, an async failure carries the events that
-      // fired before it — otherwise the trace of a rejected program is
-      // lost entirely.
-      (err) => {
-        attachTraceEvents(err, out.events);
-        throw err;
-      }
-    );
-  }
-  return Promise.resolve(out);
+  let runner = compileRunner(iroh, run.stage, true, cjsEnv);
+  return withProgramOutputOnStderrAsync(function() {
+    let result;
+    try {
+      result = runner(iroh);
+    } catch (e) {
+      attachTraceEvents(e, run.events);
+      releaseTraceRun(iroh, run);
+      throw e;
+    }
+    let out = { events: run.events, result: result };
+    if (result && typeof result.then === "function") {
+      // The run is not over until the promise settles: async
+      // continuations may still fire events. Release only then.
+      return result.then(
+        function(value) {
+          out.result = value;
+          releaseTraceRun(iroh, run);
+          return out;
+        },
+        // Like the sync path, an async failure carries the events that
+        // fired before it — otherwise the trace of a rejected program is
+        // lost entirely.
+        function(err) {
+          attachTraceEvents(err, out.events);
+          releaseTraceRun(iroh, run);
+          throw err;
+        }
+      );
+    }
+    releaseTraceRun(iroh, run);
+    return out;
+  });
 }
 // Whether this is Node.js. `process.versions.node` is the check — the
 // cfg.js IS_NODE flag (module/require) is false in the ESM dist, so it
@@ -14389,6 +15541,16 @@ let irohStagesUsers = 0;
 let irohStagesHadPrevious = false;
 let irohStagesPrevious = void 0;
 
+// Temp-file sequence for traceModule()/directModule(): never reset.
+// Stage keys are unique per Stage (a never-reset sequence in
+// src/stage/index.js), so the temp filename would be unique on the
+// key alone — but the sequence stays as belt-and-braces: Node's ESM
+// loader caches modules by URL, so a repeat URL returns the FIRST
+// trace's module without executing the new code (a later trace of
+// the same file then "succeeds" with 0 events). The sequence keeps
+// every temp file URL unique even if the key scheme ever changes.
+let tracedModuleSeq = 0;
+
 // traceModule import-specifier rewriting (1.1.1): Node's ESM loader
 // rejects extensionless relative imports and JSON imports without
 // `with { type: "json" }`, and a JSON module only provides a default
@@ -14407,22 +15569,35 @@ let irohStagesPrevious = void 0;
 // a new failure mode.
 
 // Resolve a relative import specifier against the real filesystem:
-// "./foo" -> ./foo.js if that file exists, else ./foo/index.js.
-// Already-suffixed specifiers resolve as-is. Returns the absolute
-// path, or null when nothing on disk matches.
+// "./foo" -> ./foo.js if that file exists, else ./foo.mjs, ./foo.cjs,
+// ./foo.json, ./foo/index.js, ./foo/index.mjs, ./foo/index.cjs,
+// ./foo/index.json, in that order. Already-suffixed specifiers
+// resolve as-is. Returns the absolute path, or null when nothing on
+// disk matches. The order follows Node's ESM resolution closely
+// enough to keep precedence for the existing .js cases: the exact
+// path first, then the file extensions in Node's lookup order
+// (.js before .mjs/.cjs/.json), then the directory index forms in
+// the same extension order. A .cjs target loads as CJS through the
+// mirror (mirrored .js files with module syntax are renamed .mjs;
+// .cjs files are copied verbatim and keep loading as CJS).
 function resolveRelativeTarget(fs, path, baseDir, spec) {
   let candidate = path.resolve(baseDir, spec);
   try {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-  } catch (e) { /* fall through to the .js / index.js tries */ }
-  let withJs = candidate + ".js";
-  try {
-    if (fs.existsSync(withJs) && fs.statSync(withJs).isFile()) return withJs;
-  } catch (e) { /* fall through */ }
-  let indexJs = path.join(candidate, "index.js");
-  try {
-    if (fs.existsSync(indexJs) && fs.statSync(indexJs).isFile()) return indexJs;
-  } catch (e) { /* fall through */ }
+  } catch (e) { /* fall through to the extension tries */ }
+  let suffixes = [".js", ".mjs", ".cjs", ".json"];
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let withExt = candidate + suffixes[ii];
+    try {
+      if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) return withExt;
+    } catch (e) { /* fall through */ }
+  }
+  for (let ii = 0; ii < suffixes.length; ++ii) {
+    let indexFile = path.join(candidate, "index" + suffixes[ii]);
+    try {
+      if (fs.existsSync(indexFile) && fs.statSync(indexFile).isFile()) return indexFile;
+    } catch (e) { /* fall through */ }
+  }
   return null;
 }
 
@@ -14523,7 +15698,7 @@ function mirroredPath(ctx, resolved) {
 
 // Is `node` the DEBUG-literal wrapper the patcher puts around a
 // dynamic import's specifier in generated code —
-// `import($$STx1.$30(10, "./dyn"))`? The wrapper is always a call
+// `import($$STx<n>.$30(10, "./dyn"))`? The wrapper is always a call
 // `<stage>.$<n>(<id>, <literal>)`: a member call with a numeric id
 // first and the literal second. Returns the inner string literal, or
 // null. The match is on the shape, not on which DEBUG number it is,
@@ -14962,7 +16137,7 @@ function importTracedModule(iroh, run, options) {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-trace-"));
       ownDir = true;
     }
-    let file = path.join(dir, ".iroh-trace-" + run.stage.key + ".mjs");
+    let file = path.join(dir, ".iroh-trace-" + run.stage.key + "-" + (tracedModuleSeq++) + ".mjs");
     fs.writeFileSync(file, mirror ? mirror.entryCode : script, "utf8");
     // Register the stages object for the generated module's header.
     // Snapshot whatever was there (normally nothing) only when this
@@ -14984,6 +16159,11 @@ function importTracedModule(iroh, run, options) {
           delete globalThis.__irohStages;
         }
       }
+      // The import has settled: the generated module has read its
+      // stage through the registry, and nothing reads it after.
+      // Release it here (1.1.1) — this covers traceModule and
+      // directModule alike.
+      releaseTraceRun(iroh, run);
       try {
         fs.unlinkSync(file);
       } catch (e) {
@@ -15029,7 +16209,7 @@ function importTracedModule(iroh, run, options) {
 // How it runs: the instrumented code is written to a temp `.mjs` file
 // and dynamic-imported — Node 24's vm.SourceTextModule still needs
 // --experimental-vm-modules, so it is not used. The generated script's
-// header (`const $$STx1 = Iroh.stages[...]`) cannot name an `Iroh`
+// header (`const $$STx<n> = Iroh.stages[...]`) cannot name an `Iroh`
 // binding in a module, so it is rewritten to a `globalThis.__irohStages`
 // registry holding the same `Iroh.stages` object the _Stage wrapper
 // registers into — instance identity is exact in both the CJS and ESM
@@ -15057,7 +16237,14 @@ function importTracedModule(iroh, run, options) {
 // "module"), filename (base path for relative imports). A parse error
 // rejects before running; a runtime error rejects with the events that
 // fired before it attached as error.events. Requires Node.js — in a
-// browser it rejects with a clear error.
+// browser it rejects with a clear error. The import itself goes
+// through withProgramOutputOnStderrAsync: a module runs as a real
+// .mjs file with full Node access, so without the guard its prints
+// (console, process.stdout.write, even fs.writeSync(1, …) through
+// its own node:fs import) land on the library caller's stdout raw —
+// the module entry points were the last unguarded ones (Live Test
+// #1 follow-up; analyzeModule/scanModule inherit the guard by
+// routing through here).
 function traceModule(code, options) {
   options = options || {};
   let iroh = this;
@@ -15072,7 +16259,13 @@ function traceModule(code, options) {
   } catch (e) {
     return Promise.reject(e);
   }
-  return importTracedModule(iroh, run, options);
+  // The guard is held until the import settles: the module's
+  // top-level code (top-level await included) has run by then, so
+  // the whole execution window is covered. Same accepted shape as
+  // traceAsync's guard — process-global across the run's awaits.
+  return withProgramOutputOnStderrAsync(function() {
+    return importTracedModule(iroh, run, options);
+  });
 }
 function greet() {
   if (
@@ -15666,8 +16859,60 @@ function analyze(events, options) {
     });
   }
 
+  // Unclosed frames (1.1.1, M3): a generator closed early
+  // (.return() / .close()) leaves a FUNCTION_ENTER with no matching
+  // FUNCTION_LEAVE or FUNCTION_RETURN — the tracer cannot observe the
+  // close, so the frame dangles. The call depth is still correct (the
+  // yield already dropped it), and the analysis treats an ENTER still
+  // open at the end of the trace as closed, with this note, rather
+  // than silently dropping it. A plain function closes with
+  // FUNCTION_RETURN; a generator run to completion closes with
+  // FUNCTION_LEAVE.
+  let openFrames = [];
+  for (let ii = 0; ii < events.length; ++ii) {
+    let e = events[ii];
+    if (e.event === "FUNCTION_ENTER") {
+      openFrames.push({
+        name: e.name || null,
+        indent: typeof e.indent === "number" ? e.indent : null,
+      });
+    } else if (e.event === "FUNCTION_LEAVE" || e.event === "FUNCTION_RETURN") {
+      let popped = false;
+      for (let jj = openFrames.length - 1; jj >= 0; --jj) {
+        if (
+          openFrames[jj].indent === e.indent ||
+          openFrames[jj].indent === null ||
+          typeof e.indent !== "number"
+        ) {
+          openFrames.splice(jj, 1);
+          popped = true;
+          break;
+        }
+      }
+      if (!popped && openFrames.length > 0) openFrames.pop();
+    }
+  }
+  let unclosedFrames = openFrames.length > 0
+    ? {
+        count: openFrames.length,
+        frames: openFrames.map((f) => f.name),
+        note: "Frames still open at the end of the trace (e.g. a generator closed early with .return()/.close()) — treated as closed. The call depth is unaffected: the yield already dropped the frame.",
+      }
+    : null;
+
   // --- Scorecard -------------------------------------------------------
-  // Coverage: categories fired vs total categories.
+  // Coverage: categories fired vs the categories this tracer can
+  // reach (1.1.1, F4). The denominator is the reachable set for the
+  // trace's language, not the whole model: a C++ trace firing CALL
+  // and FUNCTION is 2 of 2 reachable, not 2 of 30. `missingCategories`
+  // lists the reachable categories that did NOT fire — the ones a
+  // reader could have seen but did not. A consumer must never treat
+  // a missing `reachable` field as `total`: that would read a
+  // non-JS trace as if it were JavaScript.
+  let language = options.language || "javascript";
+  let reachableList = reachableCategories(language);
+  let reachableSet = {};
+  for (let ii = 0; ii < reachableList.length; ++ii) reachableSet[reachableList[ii]] = true;
   let totalCategories = Object.keys(CATEGORY).length;
   let firedSet = {};
   for (let ii = 0; ii < events.length; ++ii) {
@@ -15675,19 +16920,20 @@ function analyze(events, options) {
   }
   let firedCategories = Object.keys(firedSet).sort();
   let missingCategories = [];
-  let allCategories = Object.keys(CATEGORY);
-  for (let ii = 0; ii < allCategories.length; ++ii) {
-    if (!firedSet[allCategories[ii]]) missingCategories.push(allCategories[ii]);
+  for (let ii = 0; ii < reachableList.length; ++ii) {
+    if (!firedSet[reachableList[ii]]) missingCategories.push(reachableList[ii]);
   }
   let coverage = {
     fired: firedCategories.length,
+    reachable: reachableList.length,
     total: totalCategories,
-    value: totalCategories > 0
-      ? Math.round((firedCategories.length / totalCategories) * 10000) / 10000
+    value: reachableList.length > 0
+      ? Math.round((firedCategories.length / reachableList.length) * 10000) / 10000
       : 0,
     firedCategories: firedCategories,
     missingCategories: missingCategories,
-    note: "Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
+    note: firedCategories.length + " of " + reachableList.length + " reachable for a " + language +
+      " trace (" + totalCategories + " exist in the model). Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
   };
 
   // Fidelity: observed regions vs all regions. Observed = distinct
@@ -15769,6 +17015,7 @@ function analyze(events, options) {
     infos: infos,
     maxCallDepth: maxDepth,
     distinctRegions: observedRegions,
+    unclosedFrames: unclosedFrames,
   };
 
   return { findings: findings, scores: scores, summary: summary, neuron: neuron };
@@ -15777,9 +17024,17 @@ function analyze(events, options) {
 // Trace a script and analyze it in one call. Options are trace()'s,
 // plus `analyze` (thresholds / source override — `source` defaults
 // to the code being traced). Returns { events, result, analysis }.
+// Like the async version below, the traced run goes through
+// withProgramOutputOnStderr: the program's own prints are
+// redirected to stderr for the duration, so a library caller's
+// stdout stays theirs (item-6 extension — the async pair got this
+// first; the sync pair was measured leaking the same way).
 function analyzeTrace(code, options) {
   options = options || {};
-  let out = this.trace(code, options);
+  let iroh = this;
+  let out = withProgramOutputOnStderr(function() {
+    return iroh.trace(code, options);
+  });
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -15787,12 +17042,18 @@ function analyzeTrace(code, options) {
 
 // Async version of analyzeTrace(): scripts with top-level await, via
 // traceAsync(). Returns a Promise of { events, result, analysis }.
+// The traced run goes through withProgramOutputOnStderrAsync: the
+// program's own prints are redirected to stderr for the duration,
+// so a library caller's stdout stays theirs (the CLI paths got the
+// same protection in round 3; the library paths are the follow-up).
 function analyzeTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
   let analyzeOptions = options.analyze || {};
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
-  return iroh.traceAsync(code, options).then(function(out) {
+  return withProgramOutputOnStderrAsync(function() {
+    return iroh.traceAsync(code, options);
+  }).then(function(out) {
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
   });
 }
@@ -15849,17 +17110,22 @@ const VECTOR_FEATURE_NAMES = FEATURE_NAMES.concat(["coverage"]);
 // plain array Iroh.trace() returns (or the CLI's event lines, or a
 // Python/C++ tracer's — the projection only reads event/category/
 // trigger/hash/indent/value, so it works the same across languages).
-function toVector(events) {
+// `options.language` (default "javascript") picks the reachable
+// set for the coverage feature (1.1.1, F4): the coverage feature is
+// fired / reachable, not fired / total, so a function-level C++
+// trace is not penalised for the categories its tracer cannot emit.
+function toVector(events, options) {
+  options = options || {};
   events = Array.isArray(events) ? events : [];
   let features = extractFeatures(events);
-  let totalCategories = Object.keys(CATEGORY).length;
+  let reachableList = reachableCategories(options.language || "javascript");
   let fired = {};
   for (let ii = 0; ii < events.length; ++ii) {
     if (events[ii].category) fired[events[ii].category] = true;
   }
   let firedCount = Object.keys(fired).length;
-  let coverage = totalCategories > 0
-    ? Math.round((firedCount / totalCategories) * 10000) / 10000
+  let coverage = reachableList.length > 0
+    ? Math.round((firedCount / reachableList.length) * 10000) / 10000
     : 0;
   let named = {
     calls: features.calls,
@@ -16012,7 +17278,7 @@ function scan(events, options) {
   }
   maxFindings = Math.max(0, Math.floor(maxFindings));
   let analysis = analyze(events, options);
-  let vectors = toVector(events);
+  let vectors = toVector(events, { language: options.language || "javascript" });
   let allFindings = analysis.findings;
   let truncated = 0;
   let findings = allFindings;
@@ -16027,6 +17293,7 @@ function scan(events, options) {
     infos: analysis.summary.infos,
     maxCallDepth: analysis.summary.maxCallDepth,
     distinctRegions: analysis.summary.distinctRegions,
+    unclosedFrames: analysis.summary.unclosedFrames,
     language: options.language || "javascript",
     neuron: {
       label: analysis.neuron.label,
@@ -16049,10 +17316,17 @@ function scan(events, options) {
 // Scan a JS script: trace it, then scan the events. Options are
 // trace()'s, plus `analyze` (thresholds / source override — `source`
 // defaults to the code), `language` (default "javascript"),
-// `maxFindings` and `includeEvents`.
+// `maxFindings` and `includeEvents`. Like scanTraceAsync below,
+// the traced run goes through withProgramOutputOnStderr so the
+// traced program's prints land on stderr, not the library caller's
+// stdout (item-6 extension — the sync pair was measured leaking
+// the same way as the async pair did before its fix).
 function scanTrace(code, options) {
   options = options || {};
-  let out = this.trace(code, options);
+  let iroh = this;
+  let out = withProgramOutputOnStderr(function() {
+    return iroh.trace(code, options);
+  });
   // Copy: scanOptions defaults (source, language) are written onto this
   // object, and aliasing the caller's options.analyze would mutate
   // their object as a side effect of scanning.
@@ -16069,7 +17343,10 @@ function scanTrace(code, options) {
 }
 
 // Async version of scanTrace(): scripts with top-level await, via
-// traceAsync(). Returns a Promise of the scan document.
+// traceAsync(). Returns a Promise of the scan document. Like
+// analyzeTraceAsync, the traced run goes through
+// withProgramOutputOnStderrAsync so the traced program's prints
+// land on stderr, not the library caller's stdout.
 function scanTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
@@ -16082,7 +17359,9 @@ function scanTraceAsync(code, options) {
   if (options.includeEvents !== void 0 && scanOptions.includeEvents === void 0) {
     scanOptions.includeEvents = options.includeEvents;
   }
-  return iroh.traceAsync(code, options).then(function(out) {
+  return withProgramOutputOnStderrAsync(function() {
+    return iroh.traceAsync(code, options);
+  }).then(function(out) {
     return scan(out.events, scanOptions);
   });
 }
@@ -16725,6 +18004,7 @@ function directInternal(iroh, code, director, options, mode) {
   options.onEvent;
   let onDirective = options.onDirective;
   let pending = []; // issued set/skip entries not yet applied
+  let memberBlocked = new Map(); // entry -> why a reached member set point could not take the write
   let log = []; // the audit log: every directive, with its outcome
   let stopReason = null;
   let stopPending = false; // a stop was issued; re-thrown at every event until it lands
@@ -16855,11 +18135,20 @@ function directInternal(iroh, code, director, options, mode) {
             propName === parts[1] &&
             raw.property === parts[1] &&
             raw.object !== null &&
-            typeof raw.object === "object"
+            (typeof raw.object === "object" || typeof raw.object === "function")
           ) {
+            // Functions hold properties like any other object —
+            // `fn.prop = v` is ordinary JS — so a function-valued
+            // object takes the write too. (This gate used to accept
+            // only typeof "object", so a set on a function's
+            // property silently never applied.)
             try {
               raw.object[raw.property] = d.value;
             } catch (e) {
+              memberBlocked.set(
+                entry,
+                "Member assignment point for '" + d.name + "' was reached, but the object rejected the overwrite (a frozen object or a non-writable property)."
+              );
               return false;
             }
             line.result = iroh.safeValue(d.value, 3, new Set());
@@ -16871,6 +18160,22 @@ function directInternal(iroh, code, director, options, mode) {
               (node.operator === "=" ? "" : " (compound " + node.operator + " — the overwrite replaces the computed result)") +
               "; a setter property would run twice.";
             return true;
+          }
+          if (
+            propName === parts[1] &&
+            raw.property === parts[1] &&
+            raw.object !== null &&
+            raw.object !== void 0
+          ) {
+            // The point was reached and the name matched, but the
+            // object is a primitive: a property write on it cannot
+            // stick. Remember why — if the entry never applies, its
+            // note says this instead of claiming no point was
+            // reached.
+            memberBlocked.set(
+              entry,
+              "Member assignment point for '" + d.name + "' was reached, but the object is a " + typeof raw.object + ", which cannot hold a property — the directive could not be applied there."
+            );
           }
         }
       }
@@ -17056,6 +18361,7 @@ function directInternal(iroh, code, director, options, mode) {
   function finishSuccess(result) {
     for (let ii = 0; ii < pending.length; ++ii) {
       pending[ii].note =
+        memberBlocked.get(pending[ii]) ||
         "Never applied: no matching interception point was reached before the run ended.";
     }
     if (stopPending && stopEntry !== null) {
@@ -17064,6 +18370,11 @@ function directInternal(iroh, code, director, options, mode) {
         "Stop requested but the program caught the director's stop signal and ran to completion — a program that swallows every thrown value defeats a stop.";
     }
     let summary = live.finish();
+    // The record is built: the director has read the events, and the
+    // returned record holds the same events array. Release the Stage
+    // (1.1.1) — the module path already released in
+    // importTracedModule's cleanup; the release is idempotent.
+    runInternals.releaseTraceRun(iroh, run);
     return {
       result: result,
       stopped: false,
@@ -17089,6 +18400,7 @@ function directInternal(iroh, code, director, options, mode) {
         stopEntry.appliedVia = "stop";
       }
       let summary = live.finish();
+      runInternals.releaseTraceRun(iroh, run);
       return {
         result: void 0,
         stopped: true,
@@ -17109,6 +18421,7 @@ function directInternal(iroh, code, director, options, mode) {
       directives: log,
       analysis: live.snapshot(),
     };
+    runInternals.releaseTraceRun(iroh, run);
     throw e;
   }
 
@@ -17131,8 +18444,18 @@ function directInternal(iroh, code, director, options, mode) {
       // The module runs through the temp-file import; its result is
       // the namespace (like traceModule()), and a directed stop thrown
       // from a listener rejects the import with the sentinel, which
-      // finishError turns into the stopped record.
-      return runInternals.importTracedModule(iroh, run, options).then(
+      // finishError turns into the stopped record. The import goes
+      // through withProgramOutputOnStderrAsync, like traceModule():
+      // a module is a real .mjs file with full Node access, so
+      // without the guard its prints (console, process.stdout.write,
+      // fs.writeSync(1, …) through its own node:fs import) land on
+      // the library caller's stdout raw. The guard is held until the
+      // import settles, so the module's whole execution window —
+      // top-level await included — is covered; the .then handlers
+      // below are library code and run after the guard releases.
+      return withProgramOutputOnStderrAsync(function() {
+        return runInternals.importTracedModule(iroh, run, options);
+      }).then(
         function(out) { return finishSuccess(out.result); },
         finishError
       );
@@ -17176,7 +18499,10 @@ function directAsync(code, director, options) {
 // Options.filename bases relative imports, as in traceModule(). A
 // parse error rejects before running; a runtime error rejects with the
 // events that fired before it attached as error.events and the
-// direction record so far as error.direct. Requires Node.js.
+// direction record so far as error.direct. The module's own prints
+// go to stderr for the duration of the run, exactly as in
+// traceModule() — the import runs under the stdout guard.
+// Requires Node.js.
 function directModule(code, director, options) {
   let out;
   try {
@@ -18406,6 +19732,16 @@ function synthesize(code, options) {
     for (let ii = 0; ii < lf.length; ++ii) addFinding(lf[ii], allRuns[rr].stage);
   }
 
+  // Every candidate run's Stage is released now that the findings are
+  // built (site info was resolved from the stages above). The stages
+  // are needed during synthesis — remapEvent and the site lookups read
+  // them per run — so they cannot be released per run, only here at
+  // the end. Before 1.1.1 every one stayed registered in Iroh.stages
+  // forever, so a synthesis over many runs retained every trace.
+  for (let rr = 0; rr < allRuns.length; ++rr) {
+    runInternals.releaseTraceRun(iroh, allRuns[rr]);
+  }
+
   let coverage = {
     covered: coveredArms,
     total: totalArms,
@@ -18513,11 +19849,15 @@ function runIrohscriptPython(code, options, childProcess, helper, what) {
 // compiles it with the bootstrap compiler, writes the AST as JSON on
 // stdout (warnings go to stderr). No hand-rolled IrohScript parser
 // on the JS side — the bootstrap is the authority, the same way
-// Python -> JS uses Python's own ast module.
+// Python -> JS uses Python's own ast module. The AST JSON is
+// ast_with_conds: to_dict() plus the Amendment A1 Loop ``cond``
+// (golden to_dict stays cond-free; the translator needs the
+// condition to lower the conditional LOOP).
 const IROHSCRIPT_AST_HELPER = [
   "import json, sys",
   "sys.path.insert(0, sys.argv[1])",
   "from src.compiler import IrohCompiler",
+  "from src.ast_nodes import ast_with_conds",
   "src = sys.stdin.read()",
   "try:",
   "    result = IrohCompiler().compile(src)",
@@ -18526,7 +19866,7 @@ const IROHSCRIPT_AST_HELPER = [
   "    sys.exit(1)",
   "for w in result.warnings:",
   "    sys.stderr.write('warning: %s\\n' % (w,))",
-  "sys.stdout.write(json.dumps(result.ast.to_dict()))",
+  "sys.stdout.write(json.dumps(ast_with_conds(result.ast)))",
 ].join("\n");
 
 function getChildProcessSync() {
@@ -18616,7 +19956,7 @@ function recordAssumption(report, what, evidence) {
   report.assumptions.push({ what: what, evidence: evidence });
 }
 
-// 1.1.0 patch (Fix Spec 3.7): verify the emitted Python actually
+// 1.1.1 patch (Fix Spec 3.7): verify the emitted Python actually
 // runs. `report.ok` answers "did I produce text"; every user reads
 // it as "will this run". The verify block closes that gap: the
 // emitted program is executed under python3 (fed on stdin as
@@ -18810,6 +20150,22 @@ function inferType(node, ctx) {
       let lt = inferType(node.left, ctx);
       let rt = inferType(node.right, ctx);
       if (lt === null || rt === null) return null;
+      if (op === "/" || op === "%") {
+        // JS "/" always yields a Number that may be fractional
+        // (1 / 3 is 0.333..., not 0), and "%" can yield NaN from
+        // integer operands alone (x % 0). Both are typed "double"
+        // at boundaries — the same treatment the synthesized
+        // __iroh_jsdiv call gets below — so console.log / String()
+        // / concatenation format the value through __iroh_jsnum.
+        // Integral results still print bare, because __iroh_jsnum
+        // formats an integral double without a fraction. (The
+        // IrohScript/BASIC emitter carves int % int back to Int in
+        // its own view — see cppTypeOfExpr there: % is an integer
+        // operator in those targets.)
+        if (lt === "double" || rt === "double") return "double";
+        if (lt === "int" && rt === "int") return "double";
+        return null;
+      }
       if (lt === "double" || rt === "double") return "double";
       if (lt === "int" && rt === "int") return "int";
       return null;
@@ -18842,6 +20198,11 @@ function inferType(node, ctx) {
         if (name === "Number" || name === "parseFloat") return "double";
         if (name === "parseInt") return "int";
         if (name === "Boolean") return "bool";
+        // The synthesized __iroh_jsdiv call (JS "/" to Python, A10) keeps
+        // its VALUE JS-shaped but is typed double at boundaries so the
+        // string paths format through __iroh_jsnum exactly like a traced
+        // double. The C++ leg never synthesizes this call.
+        if (name === "__iroh_jsdiv") return "double";
       }
       if (
         node.callee.type === "MemberExpression" &&
@@ -18917,7 +20278,36 @@ function makeJSEmitter(target, report, env, hints) {
   let isPy = target === "python";
   let lines = [];
   let indentLevel = 0;
-  let needs = { math: false, random: false, cmath: false, algorithm: false, stdexcept: false, vectorHelper: false, unsupportedHelper: false, cout: false, jsmod: false, jsnum: false, jsbool: false };
+  let needs = { math: false, random: false, cmath: false, algorithm: false, stdexcept: false, cstdlib: false, sysexit: false, vectorHelper: false, unsupportedHelper: false, cout: false, jsmod: false, jsnum: false, jsbool: false, jsdiv: false, jsmodassign: false };
+  // Python global-write support (JS -> Python only): the names
+  // declared by top-level variable declarations in the program
+  // being emitted (computed in run()), and the stack of name sets
+  // bound by enclosing functions. A Python def that assigns a
+  // top-level name needs a `global` declaration for the write to
+  // reach the module-level binding (JS writes it directly);
+  // without one the name is local to the def, and even a read of
+  // it before the write raises UnboundLocalError.
+  let pyTopVars = null;
+  let pyScopeStack = [];
+  // Python non-finite spelling support (JS -> Python only): the
+  // names that may hold a double at runtime despite an int (or no)
+  // type in ctx.vars — assigned a double-typed value, a "%" or "/"
+  // result, or another such name, anywhere in the program
+  // (computed in run()). Python has no declared types, so the
+  // evidence type of a variable is only its FIRST value's shape;
+  // a NaN or Infinity stored into an int-evidenced variable later
+  // printed as "nan" / "inf" where JS prints "NaN" / "Infinity".
+  // At the string boundaries such a name is formatted by value
+  // through __iroh_jsnum, the same treatment intTypedWithUserCall
+  // gives a call-bearing expression. A may-analysis: over-
+  // inclusion costs only the by-value formatting (ints still
+  // print bare), never a wrong value.
+  let pyMayDouble = null;
+  // The element twin: array names whose ELEMENTS may hold a
+  // double the same way (a helper-valued store into an element
+  // of an int-evidenced array). Python lists are untyped, so the
+  // store lands; only the read's spelling was wrong.
+  let pyMayDoubleElem = null;
   let noted = {};
   function noteOnce(key, text) {
     if (!noted[key]) {
@@ -19061,11 +20451,128 @@ function makeJSEmitter(target, report, env, hints) {
         if (!isPy) needs.cmath = true;
         return isPy ? "float('-inf')" : "-INFINITY";
       }
+      if (!isPy && Number.isInteger(node.value) && Math.abs(node.value) >= 9223372036854775808) {
+        // C++ leg only: an integer-valued double at or past 2^63
+        // stringifies to a bare digit string ("100000000000000000000")
+        // that overflows every C++ integer type and wraps silently.
+        // Emit the exponential double form instead — it parses to
+        // exactly the same IEEE-754 value. (Python ints are
+        // arbitrary precision, so the digit string is exact there
+        // and stays.)
+        return node.value.toExponential();
+      }
       return String(node.value);
     }
     if (typeof node.value === "string") return JSON.stringify(node.value);
     if (typeof node.value === "boolean") return isPy ? (node.value ? "True" : "False") : (node.value ? "true" : "false");
     return unsupportedExpr("literal of unsupported type", "Literal");
+  }
+
+  // Python helper (A10): the type a && / || VALUE has. JS returns the
+  // left operand when falsy and the right otherwise, so the value's type
+  // is the operands' common type when they agree. Python's and/or already
+  // preserve the operand value (so a homogeneous non-bool pair needs NO
+  // "true"/"false" ternary — that path is for real booleans, the result of
+  // comparisons). Mixed or unknown operands resolve to null: honest
+  // unknown, handled per-boundary.
+  function pyLogicalType(node) {
+    if (node.type !== "LogicalExpression") return jsTypeOf(node, ctx);
+    let lt = pyLogicalType(node.left);
+    let rt = pyLogicalType(node.right);
+    if (lt !== null && lt === rt) return lt;
+    return null;
+  }
+
+  // An int-typed expression that CONTAINS a call to a user
+  // function: the function's trace-evidence return type records
+  // the FIRST call's return value, but a later call can return a
+  // float — a NaN or Infinity out of __iroh_jsmod / __iroh_jsdiv,
+  // whose integral results are Python ints and whose non-finite
+  // results are Python floats — and that float can flow out
+  // through the surrounding arithmetic into the boundary value.
+  // Python has no declared types, so at a string boundary the
+  // evidence type is only a formatting hint, and the bare hint
+  // prints a float NaN as "nan" where JS prints "NaN".
+  // __iroh_jsnum formats by value — ints print bare, non-finite
+  // floats get their JS spellings — so such expressions are
+  // routed through it at string boundaries.
+  function containsUserCall(node) {
+    if (!node || typeof node !== "object") return false;
+    if (Array.isArray(node)) {
+      for (let ii = 0; ii < node.length; ++ii) {
+        if (containsUserCall(node[ii])) return true;
+      }
+      return false;
+    }
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        ctx.funcs[node.callee.name]) {
+      return true;
+    }
+    let keys = Object.keys(node);
+    for (let ii = 0; ii < keys.length; ++ii) {
+      let v = node[keys[ii]];
+      if (v && typeof v === "object" && containsUserCall(v)) return true;
+    }
+    return false;
+  }
+  function intTypedWithUserCall(node) {
+    return jsTypeOf(node, ctx) === "int" && containsUserCall(node);
+  }
+
+  // This emitter's view of inferType, with one local addition: a
+  // computed element read on a variable typed std::vector<T> has
+  // the element type T. inferType types only the array itself, so
+  // an element read was "unknown" at every consumer in this
+  // emitter — a NaN stored in a double element printed as
+  // std::cout's "-nan" (C++) or Python's "nan" at the print
+  // boundary, a finite double element crashed Python string
+  // concatenation with a TypeError and failed to compile in C++,
+  // and "%" on a double element did not compile in C++ at all.
+  // The Follow-up 6 "%=" branch inlined this same lookup for its
+  // one target; here it is the emitter's general view of a read.
+  // (The shared inferType is untouched: the IrohScript/BASIC
+  // emitter keeps its own view — cppTypeOfExpr — and the reverse
+  // translators do not consult this one.)
+  function jsTypeOf(node, c) {
+    let cc = c || ctx;
+    let t = inferType(node, cc);
+    if (t === null && node && node.type === "MemberExpression" && node.computed &&
+        node.object.type === "Identifier") {
+      let vt = cc.vars[node.object.name];
+      let m = vt ? /^std::vector<(.+)>$/.exec(vt) : null;
+      if (m) t = m[1];
+    }
+    if (t === null && node && node.type === "BinaryExpression" &&
+        (node.operator === "%" || node.operator === "/")) {
+      // inferType's recursion types the operands with its own
+      // view, so a member-read operand was invisible to it and
+      // the whole expression came back unknown. Apply inferType's
+      // own stated rule for these two operators — the result is
+      // "double" when either operand is double, and also when
+      // both are int (a quotient is fractional in general, a
+      // remainder can be NaN) — to the emitter-view operand types.
+      let lt = jsTypeOf(node.left, cc);
+      let rt = jsTypeOf(node.right, cc);
+      if (lt === "double" || rt === "double") t = "double";
+      else if (lt === "int" && rt === "int") t = "double";
+    }
+    return t;
+  }
+
+  // Python boundaries: may this expression's value be a double
+  // at runtime despite an int (or absent) evidence type — a bare
+  // name in the may-double set, or an element read on an array in
+  // the may-double-element set (see run())? Such a value can be a
+  // NaN or an Infinity whose Python spelling differs from JS's,
+  // so the Python string boundaries format it by value.
+  function pyMayBeDouble(node) {
+    if (!node || !pyMayDouble) return false;
+    if (node.type === "Identifier") return !!pyMayDouble[node.name];
+    if (node.type === "MemberExpression" && node.computed &&
+        node.object.type === "Identifier") {
+      return !!(pyMayDoubleElem && pyMayDoubleElem[node.object.name]);
+    }
+    return false;
   }
 
   // Python helper: render an expression as a string for concatenation.
@@ -19074,12 +20581,26 @@ function makeJSEmitter(target, report, env, hints) {
   // bools, __iroh_jsnum for doubles (str() formats 1e16 as "1e+16",
   // where JS prints "10000000000000000").
   function pyStringOf(node) {
-    let t = inferType(node, ctx);
+    let t = jsTypeOf(node, ctx);
+    if (node.type === "LogicalExpression") t = pyLogicalType(node);
     let s = expr(node);
     if (t === "std::string") return s;
-    if (t === "int") return "str(" + s + ")";
+    if (t === "int") {
+      if (intTypedWithUserCall(node) ||
+          pyMayBeDouble(node)) {
+        needs.jsnum = true;
+        return "__iroh_jsnum(" + s + ")";
+      }
+      return "str(" + s + ")";
+    }
     if (t === "bool") return '("true" if ' + s + ' else "false")';
     if (t === "double") {
+      needs.jsnum = true;
+      return "__iroh_jsnum(" + s + ")";
+    }
+    if (pyMayBeDouble(node)) {
+      // No evidence type, but the name may hold a double (see
+      // pyMayDouble): format by value like the int case above.
       needs.jsnum = true;
       return "__iroh_jsnum(" + s + ")";
     }
@@ -19088,6 +20609,13 @@ function makeJSEmitter(target, report, env, hints) {
         "string concatenation of an array in Python (JS joins with commas; Python str() prints brackets)",
         "BinaryExpression"
       );
+    }
+    if (node.type === "LogicalExpression") {
+      // Mixed/unknown operands (A10): Python's and/or preserve the
+      // operand like JS &&/||, but str + number is a TypeError, so coerce
+      // with str() — JS String()'s closest honest neighbour — instead of
+      // assuming a string.
+      return "str(" + s + ")";
     }
     recordAssumption(
       report,
@@ -19103,7 +20631,7 @@ function makeJSEmitter(target, report, env, hints) {
   // concatenation — so literals and the bool ternary (whose arms are
   // literals) are wrapped in std::string(...).
   function cppStringOf(node) {
-    let t = inferType(node, ctx);
+    let t = jsTypeOf(node, ctx);
     let s = expr(node);
     if (t === "std::string") {
       if (node.type === "Literal" && typeof node.value === "string") return "std::string(" + s + ")";
@@ -19127,19 +20655,16 @@ function makeJSEmitter(target, report, env, hints) {
 
   function templateLiteral(node) {
     if (isPy) {
-      // 1.1.0 patch (Fix Spec 3.5 Option 1): concatenation, NOT an
+      // 1.1.1 patch (Fix Spec 3.5 Option 1): concatenation, NOT an
       // f-string. Property P1 (spec 3.2): on Python before 3.12 a
       // replacement field cannot contain the delimiter quote, a
       // backslash, # or an unbalanced brace/colon — and every branch
       // that pushed a raw expression into {...} violated it in
-      // principle. In 1.1.0 that was four branches, not one: string
-      // literals, ternaries of strings, literal text + a field, and
-      // the bool branch, which emitted an inline ("true" if v else
-      // "false") ternary inside the field (1.1.1 fixed bool only, as
-      // D1). All four emitted SyntaxErrors on 3.9-3.11 while the
-      // report said ok. Concatenation has no delimiter rules: the
-      // expression sits in ordinary parentheses. Literal text is
-      // emitted with JSON.stringify — a real serialiser, not the
+      // principle (string literals, ternaries of strings, literal
+      // text + a field all emitted SyntaxErrors on 3.9-3.11 while
+      // the report said ok). Concatenation has no delimiter rules:
+      // the expression sits in ordinary parentheses. Literal text
+      // is emitted with JSON.stringify — a real serialiser, not the
       // hand-rolled regex chain (which missed newlines and other
       // control characters). One deviation from the spec's sketch:
       // ints go through str(), not bare — "a" + 5 is a TypeError in
@@ -19152,9 +20677,21 @@ function makeJSEmitter(target, report, env, hints) {
         if (raw !== "") parts.push(JSON.stringify(raw));
         if (ii < node.expressions.length) {
           let e = node.expressions[ii];
-          let t = inferType(e, ctx);
+          let t = jsTypeOf(e, ctx);
+          // A10: a && / || interpolates as its VALUE (the operand), not
+          // as a forced bool — homogeneous bools still render "true"/
+          // "false" exactly like before.
+          if (e.type === "LogicalExpression") t = pyLogicalType(e);
           if (t === "std::string") {
             parts.push(expr(e));
+          } else if (t === "int" && (intTypedWithUserCall(e) ||
+              pyMayBeDouble(e))) {
+            // Value-aware formatting, as at the print boundary:
+            // a call inside may return a non-finite float, and so
+            // may a double stored into an int-evidenced variable
+            // (see pyMayDouble).
+            needs.jsnum = true;
+            parts.push("__iroh_jsnum(" + expr(e) + ")");
           } else if (t === "int") {
             parts.push("str(" + expr(e) + ")");
           } else if (t === "bool") {
@@ -19171,6 +20708,11 @@ function makeJSEmitter(target, report, env, hints) {
               "template literal interpolation of an array in Python (JS joins with commas; Python str() prints brackets)",
               "TemplateLiteral"
             );
+          } else if (pyMayBeDouble(e)) {
+            // No evidence type, but the name may hold a double
+            // (see pyMayDouble): format by value, not str().
+            needs.jsnum = true;
+            parts.push("__iroh_jsnum(" + expr(e) + ")");
           } else {
             // Unknown type: str() is JS ToString's closest honest
             // neighbour (an object prints its repr, not
@@ -19197,7 +20739,7 @@ function makeJSEmitter(target, report, env, hints) {
       if (raw !== "") parts.push("std::string(" + JSON.stringify(raw) + ")");
       if (ii < node.expressions.length) {
         let e = node.expressions[ii];
-        let t = inferType(e, ctx);
+        let t = jsTypeOf(e, ctx);
         if (t === "std::string") parts.push(expr(e));
         else if (t === "int") parts.push("std::to_string(" + expr(e) + ")");
         else if (t === "bool") parts.push("((" + expr(e) + ') ? "true" : "false")');
@@ -19250,11 +20792,23 @@ function makeJSEmitter(target, report, env, hints) {
             args.push('"null"');
           } else if (a.type === "Literal" && typeof a.value === "boolean") {
             args.push(a.value ? '"true"' : '"false"');
-          } else if (inferType(a, ctx) === "bool") {
+          } else if ((a.type === "LogicalExpression" ? pyLogicalType(a) : jsTypeOf(a, ctx)) === "bool") {
             args.push('("true" if ' + expr(a) + ' else "false")');
-          } else if (inferType(a, ctx) === "double") {
+          } else if (jsTypeOf(a, ctx) === "double") {
             // print() uses str(), which formats 1e16 as "1e+16"
             // where JS prints "10000000000000000".
+            needs.jsnum = true;
+            args.push("__iroh_jsnum(" + expr(a) + ")");
+          } else if (intTypedWithUserCall(a)) {
+            // Evidence-typed int, but a call inside may return a
+            // non-finite float (see intTypedWithUserCall): format
+            // by value so it prints "NaN", not "nan".
+            needs.jsnum = true;
+            args.push("__iroh_jsnum(" + expr(a) + ")");
+          } else if (pyMayBeDouble(a)) {
+            // The variable may hold a double despite its int (or
+            // absent) evidence (see pyMayDouble): a stored NaN or
+            // Infinity must print with its JS spelling.
             needs.jsnum = true;
             args.push("__iroh_jsnum(" + expr(a) + ")");
           } else {
@@ -19325,7 +20879,7 @@ function makeJSEmitter(target, report, env, hints) {
       }
       if (name === "String") {
         if (isPy) {
-          let at = inferType(node.arguments[0], ctx);
+          let at = jsTypeOf(node.arguments[0], ctx);
           if (at === "double") {
             // str() formats 1e16 as "1e+16"; JS prints "10000000000000000".
             needs.jsnum = true;
@@ -19334,6 +20888,15 @@ function makeJSEmitter(target, report, env, hints) {
           if (at === "bool") {
             // str(True) is "True"; JS String(true) is "true".
             return '("true" if ' + expr(node.arguments[0]) + ' else "false")';
+          }
+          if ((at === "int" && intTypedWithUserCall(node.arguments[0])) ||
+              pyMayBeDouble(node.arguments[0])) {
+            // Same value-aware formatting as the print boundary:
+            // a later call may return a non-finite float, and so
+            // may a double stored into an int-evidenced variable
+            // (see pyMayDouble).
+            needs.jsnum = true;
+            return "__iroh_jsnum(" + expr(node.arguments[0]) + ")";
           }
           if (at && at.indexOf("std::vector<") === 0) {
             return unsupportedExpr(
@@ -19348,11 +20911,11 @@ function makeJSEmitter(target, report, env, hints) {
         // JS number formatter. std::to_string(true) is "1", not
         // "true" — bools get the ternary. Ints and strings keep
         // std::to_string.
-        if (inferType(node.arguments[0], ctx) === "double") {
+        if (jsTypeOf(node.arguments[0], ctx) === "double") {
           needs.jsnum = true;
           return "__iroh_jsnum(" + expr(node.arguments[0]) + ")";
         }
-        if (inferType(node.arguments[0], ctx) === "bool") {
+        if (jsTypeOf(node.arguments[0], ctx) === "bool") {
           return "std::string(((" + expr(node.arguments[0]) + ') ? "true" : "false"))';
         }
         return "std::to_string(" + expr(node.arguments[0]) + ")";
@@ -19380,6 +20943,21 @@ function makeJSEmitter(target, report, env, hints) {
       let prop = node.callee.computed
         ? null
         : (node.callee.property.name !== void 0 ? node.callee.property.name : node.callee.property.value);
+      // process.exit(code): the program ends. It only ever reaches
+      // this emitter from a BASIC END/STOP (the BASIC leg emits it)
+      // or from user JS calling it directly. Python gets sys.exit
+      // (with an import), C++ gets std::exit (with <cstdlib>) — both
+      // end the program in any context, so code after the call stays
+      // unreachable exactly as in the source. No arg means code 0.
+      if (node.callee.object.type === "Identifier" && node.callee.object.name === "process" && prop === "exit") {
+        let code = node.arguments.length > 0 ? expr(node.arguments[0]) : "0";
+        if (isPy) {
+          needs.sysexit = true;
+          return "sys.exit(" + code + ")";
+        }
+        needs.cstdlib = true;
+        return "std::exit(" + code + ")";
+      }
       let obj = expr(node.callee.object);
       if (prop === "push") {
         let args = node.arguments.map(function(a) { return expr(a); }).join(", ");
@@ -19397,6 +20975,28 @@ function makeJSEmitter(target, report, env, hints) {
       return unsupportedExpr("method call ." + prop + " is not in the v1 scope", "CallExpression");
     }
     return unsupportedExpr("call of computed or unusual callee", "CallExpression");
+  }
+
+  // A divisor that is a nonzero numeric literal (optionally
+  // signed) can never be zero at runtime.
+  function provablyNonzero(node) {
+    if (node.type === "Literal") return typeof node.value === "number" && node.value !== 0;
+    if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
+      return provablyNonzero(node.argument);
+    }
+    return false;
+  }
+
+  // A divisor that is literally 1 or -1 (optionally signed):
+  // "x /= d" then stores exactly x or -x — integral, finite, and
+  // crash-free for every target value, the one compound-division
+  // shape an int-typed target can hold exactly.
+  function provablyUnitDivisor(node) {
+    if (node.type === "Literal") return typeof node.value === "number" && (node.value === 1 || node.value === -1);
+    if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
+      return provablyUnitDivisor(node.argument);
+    }
+    return false;
   }
 
   function binaryExpr(node, parentPrec) {
@@ -19424,11 +21024,63 @@ function makeJSEmitter(target, report, env, hints) {
       // C++ % is truncated like JS, but only for integers — % on
       // doubles does not compile. Route double operands through
       // std::fmod (also truncated, so the semantics match).
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       if (lt === "double" || rt === "double") {
         needs.cmath = true;
         return "std::fmod(" + expr(node.left) + ", " + expr(node.right) + ")";
+      }
+      if (lt === "int" && rt === "int" && !provablyNonzero(node.right)) {
+        // Integer % by zero is a SIGFPE in C++: the emitted program
+        // crashed where JS produces NaN (and report.ok stayed
+        // true). Route through std::fmod — NaN for a zero divisor,
+        // and the exact truncated remainder otherwise (fmod is
+        // exact for every integer a double can hold, which is
+        // every integer JS can hold exactly). A provably nonzero
+        // literal divisor keeps the native operator: it cannot
+        // crash, stays exact across the whole int64 range, and
+        // keeps % usable inside bitwise/shift operands, whose
+        // operands this leg cannot type as double (the "/"
+        // widening has the same boundary — (6 / 2) & 1 does not
+        // compile either). A non-literal divisor inside a bitwise
+        // operand now meets that same boundary instead of crashing
+        // at runtime when the divisor is zero.
+        needs.cmath = true;
+        return "std::fmod(" + expr(node.left) + ", " + expr(node.right) + ")";
+      }
+    }
+    if (op === "/" && isPy) {
+      // A10: JS "/" to Python. Python's "/" ALWAYS yields a float, so
+      // an even division printed "3.0" where JS prints "3", and the
+      // float-ness then leaked into every downstream product
+      // (f = 6/2; f * 2 printed "6.0"). Keep the VALUE JS-shaped through
+      // a helper (the __iroh_jsmod doctrine): an integral quotient within
+      // the safe-integer range comes back int — it prints bare, str()s
+      // bare, and stays int-exact in later arithmetic — while anything
+      // else comes back float. The emitted call is typed "double" by
+      // inferType, so string boundaries format through __iroh_jsnum
+      // exactly like a traced double. Division by zero is handled
+      // inside the helper: JS gives +-Infinity or NaN, and the
+      // helper manufactures those from an overflow instead of
+      // raising Python's ZeroDivisionError (the "%" gap was closed
+      // the same way in the __iroh_jsmod body).
+      needs.jsdiv = true;
+      return "__iroh_jsdiv(" + expr(node.left) + ", " + expr(node.right) + ")";
+    }
+    if (op === "/") {
+      // C++ leg: JS "/" is floating division, but C++ "/" on two
+      // ints truncates — 1 / 3 silently became 0 in the emitted
+      // program while the report said ok. When either operand is a
+      // double the native operator already promotes; otherwise
+      // widen the left operand (the right promotes to match), so
+      // the quotient is computed in double — which is also the
+      // type inferType reports for "/". The right operand keeps
+      // the generic path's paren discipline below.
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
+      if (lt !== "double" && rt !== "double") {
+        let divPrec = precedence(node);
+        return "double(" + expr(node.left) + ") / " + paren(expr(node.right), node.right, divPrec);
       }
     }
     let outOp = op;
@@ -19441,8 +21093,8 @@ function makeJSEmitter(target, report, env, hints) {
       // String concatenation: either side a string (or a string
       // literal) makes the whole `+` a concat. Python refuses str +
       // number at runtime, so route non-strings through pyStringOf.
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       let leftIsStr = lt === "std::string" || (node.left.type === "Literal" && typeof node.left.value === "string");
       let rightIsStr = rt === "std::string" || (node.right.type === "Literal" && typeof node.right.value === "string");
       if (leftIsStr || rightIsStr) {
@@ -19455,8 +21107,8 @@ function makeJSEmitter(target, report, env, hints) {
       // is const char*, so `"a" + 1` would compile as pointer
       // arithmetic — route everything through cppStringOf, which
       // wraps literals and bool ternaries in std::string(...).
-      let lt = inferType(node.left, ctx);
-      let rt = inferType(node.right, ctx);
+      let lt = jsTypeOf(node.left, ctx);
+      let rt = jsTypeOf(node.right, ctx);
       let leftIsStr = lt === "std::string" || (node.left.type === "Literal" && typeof node.left.value === "string");
       let rightIsStr = rt === "std::string" || (node.right.type === "Literal" && typeof node.right.value === "string");
       if (leftIsStr || rightIsStr) {
@@ -19505,7 +21157,7 @@ function makeJSEmitter(target, report, env, hints) {
           }
         }
         if (isPy) return "[" + parts.join(", ") + "]";
-        let elemType = inferType(node.elements[0], ctx);
+        let elemType = jsTypeOf(node.elements[0], ctx);
         if (!elemType) {
           return unsupportedExpr(
             "array literal element type could not be determined in C++",
@@ -19550,6 +21202,97 @@ function makeJSEmitter(target, report, env, hints) {
         }
         if (op === "||=" || op === "&&=" || op === "??=") {
           return unsupportedExpr("logical assignment " + op + " has no C++ equivalent", "AssignmentExpression");
+        }
+        if (op === "%=" && !isPy && (node.left.type === "Identifier" || node.left.type === "MemberExpression")) {
+          // x %= d in C++ is broken two ways, by the target's type.
+          // A double-typed target: native %= does not compile at
+          // all (no operator%= for doubles), for any divisor — the
+          // std::fmod rewrite is the only form, and it is exact,
+          // NaN on a zero divisor included. An int-typed target
+          // with a possibly-zero divisor: native %= is the same
+          // SIGFPE as binary % (see binaryExpr), and the fmod
+          // rewrite cannot save it — JS's result is NaN, an int
+          // cannot hold NaN, and the rewrite would store an
+          // implementation-defined integer (observed: INT_MIN)
+          // where JS has NaN, a silent wrong answer worse than
+          // the crash. So that case refuses, the same doctrine as
+          // cppSignature's conflicts. (A variables type hint does
+          // NOT select the rewrite: the declaration walk re-derives
+          // ctx.vars from the initializer, overwriting the hint.)
+          // Member targets: the typable member in v1 is an array
+          // element — inferType types only the array itself, so
+          // the element type comes from the variable's
+          // std::vector<T>. A double element goes through
+          // __iroh_jsmodassign, whose reference parameter binds
+          // the element after ONE evaluation of the target (the
+          // plain rewrite would evaluate a[f()] twice); an int
+          // element with a possibly-zero divisor refuses, like
+          // the variable case. A member whose type is not knowable
+          // here (a property on an object — itself outside the v1
+          // scope) falls through to the native form, as before.
+          let lt = jsTypeOf(node.left, ctx);
+          if (lt === null && node.left.type === "MemberExpression" && node.left.computed && node.left.object.type === "Identifier") {
+            let vt = ctx.vars[node.left.object.name];
+            let vm = vt ? /^std::vector<(.+)>$/.exec(vt) : null;
+            if (vm) lt = vm[1];
+          }
+          let rt = jsTypeOf(node.right, ctx);
+          if (lt === "double" && (rt === "int" || rt === "double")) {
+            needs.cmath = true;
+            let target = expr(node.left);
+            if (node.left.type === "MemberExpression") {
+              needs.jsmodassign = true;
+              return "__iroh_jsmodassign(" + target + ", " + expr(node.right) + ")";
+            }
+            return target + " = std::fmod(" + target + ", " + expr(node.right) + ")";
+          }
+          if (lt === "int" && rt === "int" && !provablyNonzero(node.right)) {
+            if (node.left.type === "MemberExpression") {
+              return unsupportedExpr(
+                "'%=' on '" + expr(node.left) + "' with a divisor that may be zero: JS yields NaN, which the element's int type cannot hold (use a provably nonzero divisor, or keep the values in a double-typed array)",
+                "AssignmentExpression"
+              );
+            }
+            return unsupportedExpr(
+              "'%=' on '" + node.left.name + "' with a divisor that may be zero: JS yields NaN, which the variable's int type cannot hold (use a provably nonzero divisor, or keep the value in a double-typed variable)",
+              "AssignmentExpression"
+            );
+          }
+        }
+        if (op === "/=" && !isPy && (node.left.type === "Identifier" || node.left.type === "MemberExpression")) {
+          // x /= d in C++ on an int-typed target is broken more
+          // deeply than "%=": the quotient JS computes is a
+          // double — fractional in general (10 /= 4 stores 2.5),
+          // and NaN or an infinity for a zero divisor. Native /=
+          // on an int truncates the fraction silently (10 /= 4
+          // stored 2) and SIGFPEs on the zero divisor. There is
+          // no helper route like "%="'s: the result must be
+          // STORED in the target, and an int cannot hold the
+          // quotient, so an int target refuses — the "%="
+          // doctrine, except that a provably nonzero divisor
+          // does not rescue it (two ints' quotient is fractional
+          // in general, not merely unsafe at zero). The one exact
+          // native case is a divisor of literally 1 or -1. A
+          // double-typed target needs no branch: native /= on
+          // doubles IS the JS semantics — finite quotients exact,
+          // a zero divisor yields the infinities and NaN — and
+          // the "%=" helper exists only because "%" has no double
+          // form in C++ at all. (jsTypeOf types an array element
+          // target from the array's std::vector<T>, as in the
+          // "%=" branch.)
+          let lt = jsTypeOf(node.left, ctx);
+          if (lt === "int" && !provablyUnitDivisor(node.right)) {
+            if (node.left.type === "MemberExpression") {
+              return unsupportedExpr(
+                "'/=' on '" + expr(node.left) + "': JS's quotient is fractional in general (and NaN or an infinity for a zero divisor), which the element's int type cannot hold (use a divisor of exactly 1 or -1, or keep the values in a double-typed array)",
+                "AssignmentExpression"
+              );
+            }
+            return unsupportedExpr(
+              "'/=' on '" + node.left.name + "': JS's quotient is fractional in general (and NaN or an infinity for a zero divisor), which the variable's int type cannot hold (use a divisor of exactly 1 or -1, or keep the value in a double-typed variable)",
+              "AssignmentExpression"
+            );
+          }
         }
         let left = expr(node.left);
         let right = expr(node.right);
@@ -19614,6 +21357,26 @@ function makeJSEmitter(target, report, env, hints) {
     let sig = { params: [], ret: null };
     let traceFn = ctx.funcs[fnName];
     let paramsFromTrace = false;
+    // A params conflict in the trace evidence refuses outright,
+    // before the loop below resolves any parameter's type: the
+    // check used to sit inside the loop, gated on
+    // traceFn.paramsFrom === "trace" — but the hints seeding
+    // overwrites paramsFrom with "hint" whenever a params hint is
+    // present, so a hint silently masked a recorded conflict and
+    // the function translated with the hint's type (ok: true).
+    // Hoisted like the returns-conflict check below: a hint fills
+    // gaps but never overrides trace evidence.
+    if (traceFn && traceFn.paramsConflict && traceFn.paramsConflict.length > 0) {
+      let c = traceFn.paramsConflict[0];
+      let cp = fnNode.params[c.index];
+      let cpname = cp ? (cp.type === "Identifier" ? cp.name : (cp.left && cp.left.name) || "?") : "?";
+      markUnsupported(
+        report,
+        "FunctionDeclaration",
+        "C++ parameter '" + cpname + "' of '" + fnName + "' was called with conflicting types (" + c.first + " in the first call, " + c.other + " in call " + (c.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
+      );
+      return null;
+    }
     for (let ii = 0; ii < fnNode.params.length; ++ii) {
       let p = fnNode.params[ii];
       let pname = p.type === "Identifier" ? p.name : (p.left && p.left.name) || "?";
@@ -19635,22 +21398,11 @@ function makeJSEmitter(target, report, env, hints) {
         );
         return null;
       }
-      // A conflict recorded across calls (trace types only — a hint
-      // fills gaps but never overrides trace evidence, so it cannot
-      // rescue a conflict). One C++ signature cannot cover two types.
-      if (traceFn && traceFn.paramsFrom === "trace" && traceFn.paramsConflict) {
-        for (let ci = 0; ci < traceFn.paramsConflict.length; ++ci) {
-          let c = traceFn.paramsConflict[ci];
-          if (c.index === ii) {
-            markUnsupported(
-              report,
-              "FunctionDeclaration",
-              "C++ parameter '" + pname + "' of '" + fnName + "' was called with conflicting types (" + c.first + " in the first call, " + c.other + " in call " + (c.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
-            );
-            return null;
-          }
-        }
-      }
+      // A conflict recorded across calls was already refused
+      // above, before this loop ran (the hoisted check): a hint
+      // fills gaps but never overrides trace evidence, so it
+      // cannot rescue a conflict. One C++ signature cannot cover
+      // two types.
       sig.params.push(t + " " + pname + def);
     }
     if (paramsFromTrace) {
@@ -19663,6 +21415,22 @@ function makeJSEmitter(target, report, env, hints) {
     }
     let ret = null;
     let retFromTrace = false;
+    // A return-type conflict in the trace evidence refuses
+    // outright, before the hint or the static walk is consulted:
+    // a hint fills gaps but never overrides trace evidence, and a
+    // statically uniform return statement (`return r;`, where the
+    // variable's type varies by call) does not erase what the
+    // calls actually returned. (This check used to sit inside the
+    // static walk's fallback branch, so both a returns hint and a
+    // uniform-looking return statement bypassed it.)
+    if (traceFn && traceFn.returnsConflict) {
+      markUnsupported(
+        report,
+        "FunctionDeclaration",
+        "C++ return type of '" + fnName + "' differs across calls (" + traceFn.returnsConflict.first + " in the first call, " + traceFn.returnsConflict.other + " in call " + (traceFn.returnsConflict.call + 1) + ") — one C++ signature cannot cover both; split the function into one per return type (a type hint cannot override trace evidence)"
+      );
+      return null;
+    }
     if (hints && hints.functions && hints.functions[fnName] && hints.functions[fnName].returns) {
       ret = hints.functions[fnName].returns;
     }
@@ -19685,7 +21453,7 @@ function makeJSEmitter(target, report, env, hints) {
         ret = "void";
       } else {
         let types = [];
-        for (let ii = 0; ii < rets.length; ++ii) types.push(inferType(rets[ii], ctx));
+        for (let ii = 0; ii < rets.length; ++ii) types.push(jsTypeOf(rets[ii], ctx));
         let first = types[0];
         let allSame = first !== null;
         for (let ii = 1; ii < types.length; ++ii) {
@@ -19693,15 +21461,8 @@ function makeJSEmitter(target, report, env, hints) {
         }
         if (allSame) ret = first;
         else if (traceFn && traceFn.returns) {
-          // Conflicting return types across calls refuse, like params.
-          if (traceFn.returnsConflict) {
-            markUnsupported(
-              report,
-              "FunctionDeclaration",
-              "C++ return type of '" + fnName + "' differs across calls (" + traceFn.returnsConflict.first + " in the first call, " + traceFn.returnsConflict.other + " in call " + (traceFn.returnsConflict.call + 1) + ") — one C++ signature cannot cover both; split the function into one per argument type (a type hint cannot override trace evidence)"
-            );
-            return null;
-          }
+          // A returnsConflict in the trace evidence was already
+          // refused above, before this walk ran.
           ret = traceFn.returns;
           if (traceFn.returnsFrom === "trace") retFromTrace = true;
         }
@@ -19728,6 +21489,91 @@ function makeJSEmitter(target, report, env, hints) {
     return sig;
   }
 
+  // Collect a function's bound and written names for the Python
+  // `global` computation, without crossing nested-function
+  // boundaries (a nested function's assignments belong to it; its
+  // NAME is a binding here). "bound" is params + declared +
+  // assigned — Python's own rule for what makes a name local to a
+  // def. "writes" are the assigned names that are neither params
+  // nor declared in this function: candidates for a `global` line,
+  // subject to the top-level and enclosing-scope checks in
+  // emitFunction.
+  function pyFunctionNames(fnNode) {
+    let params = {};
+    let declared = {};
+    let assigned = [];
+    let assignedSeen = {};
+    function noteAssigned(name) {
+      if (!assignedSeen[name]) {
+        assignedSeen[name] = true;
+        assigned.push(name);
+      }
+    }
+    function walk(node) {
+      if (!node || typeof node.type !== "string") return;
+      switch (node.type) {
+        case "FunctionDeclaration":
+          if (node.id && node.id.type === "Identifier") declared[node.id.name] = true;
+          return;
+        case "FunctionExpression":
+        case "ArrowFunctionExpression":
+          return;
+        case "VariableDeclaration":
+          for (let ii = 0; ii < node.declarations.length; ++ii) {
+            let d = node.declarations[ii];
+            if (d.id && d.id.type === "Identifier") declared[d.id.name] = true;
+            if (d.init) walk(d.init);
+          }
+          return;
+        case "AssignmentExpression":
+          if (node.left.type === "Identifier") noteAssigned(node.left.name);
+          else walk(node.left);
+          walk(node.right);
+          return;
+        case "UpdateExpression":
+          if (node.argument.type === "Identifier") noteAssigned(node.argument.name);
+          return;
+        case "ForOfStatement":
+        case "ForInStatement":
+          if (node.left.type === "Identifier") noteAssigned(node.left.name);
+          else walk(node.left);
+          walk(node.right);
+          walk(node.body);
+          return;
+        default: {
+          let keys = Object.keys(node);
+          for (let ii = 0; ii < keys.length; ++ii) {
+            let v = node[keys[ii]];
+            if (Array.isArray(v)) {
+              for (let jj = 0; jj < v.length; ++jj) walk(v[jj]);
+            } else if (v && typeof v === "object") {
+              walk(v);
+            }
+          }
+          return;
+        }
+      }
+    }
+    for (let ii = 0; ii < fnNode.params.length; ++ii) {
+      let p = fnNode.params[ii];
+      if (p.type === "Identifier") params[p.name] = true;
+      else if (p.type === "AssignmentPattern" && p.left.type === "Identifier") params[p.left.name] = true;
+    }
+    if (fnNode.body) walk(fnNode.body);
+    let bound = {};
+    let pk = Object.keys(params);
+    for (let ii = 0; ii < pk.length; ++ii) bound[pk[ii]] = true;
+    let dk = Object.keys(declared);
+    for (let ii = 0; ii < dk.length; ++ii) bound[dk[ii]] = true;
+    for (let ii = 0; ii < assigned.length; ++ii) bound[assigned[ii]] = true;
+    let writes = [];
+    for (let ii = 0; ii < assigned.length; ++ii) {
+      let nm = assigned[ii];
+      if (!params[nm] && !declared[nm]) writes.push(nm);
+    }
+    return { bound: bound, writes: writes };
+  }
+
   // Emit a function body (a BlockStatement's statements) at the
   // current indent. An empty body gets `pass` (Python) / nothing (C++
   // braces are emitted by the caller).
@@ -19746,7 +21592,52 @@ function makeJSEmitter(target, report, env, hints) {
     if (isPy) {
       let params = paramList(fnNode.params);
       emitLine("def " + fnName + "(" + params.join(", ") + "):");
+      // A write to a name this def does not bind needs a
+      // declaration line: Python makes any assigned name local to
+      // the def, so without one the write — and any read of the
+      // name earlier in the same body — hits an UnboundLocalError
+      // where JS writes through to the outer binding. A name bound
+      // by an enclosing function is a closure write and takes
+      // `nonlocal` (Python's search for it skips the module scope,
+      // exactly as JS's write lands on the enclosing binding even
+      // when a top-level name shadows it); any other written name
+      // that resolves to a top-level declaration takes `global`.
+      let names = pyFunctionNames(fnNode);
+      let globals = [];
+      let nonlocals = [];
+      for (let ii = 0; ii < names.writes.length; ++ii) {
+        let nm = names.writes[ii];
+        let enclosed = false;
+        for (let jj = 0; jj < pyScopeStack.length; ++jj) {
+          if (pyScopeStack[jj][nm]) { enclosed = true; break; }
+        }
+        if (enclosed) nonlocals.push(nm);
+        else if (pyTopVars && pyTopVars[nm]) globals.push(nm);
+      }
+      if (globals.length > 0 || nonlocals.length > 0) {
+        indentLevel += 1;
+        if (globals.length > 0) emitLine("global " + globals.join(", "));
+        if (nonlocals.length > 0) emitLine("nonlocal " + nonlocals.join(", "));
+        indentLevel -= 1;
+      }
+      // The stack records this def's TRUE locals for the defs
+      // nested inside it: its bound names minus the ones declared
+      // `global` or `nonlocal` here. A name declared `global` is
+      // not an enclosing binding (a nested def's `nonlocal` search
+      // would find no binding for it and raise SyntaxError — the
+      // name resolves to the module, so the nested def takes
+      // `global` for it instead), and a name declared `nonlocal`
+      // lives in a further-out def, whose own stack entry is the
+      // binding a nested def's `nonlocal` must find.
+      let trueLocals = {};
+      let bk = Object.keys(names.bound);
+      for (let ii = 0; ii < bk.length; ++ii) {
+        let nm = bk[ii];
+        if (globals.indexOf(nm) === -1 && nonlocals.indexOf(nm) === -1) trueLocals[nm] = true;
+      }
+      pyScopeStack.push(trueLocals);
       emitBody(fnNode.body);
+      pyScopeStack.pop();
       return;
     }
     let sig = cppSignature(fnNode, fnName);
@@ -19792,6 +21683,49 @@ function makeJSEmitter(target, report, env, hints) {
       else return null;
     } else return null;
     return { name: name, start: start, op: test.operator, end: test.right, step: step };
+  }
+
+  // Python compound assignment: is re-emitting this target's text
+  // side-effect-free? A name is a plain read; a member chain is
+  // pure when every object step is pure and every computed key is
+  // a literal or a name. Anything else (a call anywhere in the
+  // chain) can run user code, and the rewrite in pyCompoundAssign
+  // reads the target before storing through it — two evaluations
+  // — so such targets keep the native form.
+  function pyPureTarget(node) {
+    if (node.type === "Identifier") return true;
+    if (node.type !== "MemberExpression") return false;
+    if (!pyPureTarget(node.object)) return false;
+    if (!node.computed) return true;
+    return node.property.type === "Literal" || node.property.type === "Identifier";
+  }
+
+  // JS -> Python "%=" and "/=" in statement position. The native
+  // forms diverge from JS: "%" is floored where JS's is truncated
+  // (-5 %= 3 stored 1; JS stores -2), a zero divisor raises
+  // ZeroDivisionError where JS yields NaN (%=) or the infinities
+  // (/=), and "/=" always stores a float (10 /= 5 stored 2.0,
+  // printing "2.0" where JS prints "2"). Route both through the
+  // binary operators' helpers — __iroh_jsmod / __iroh_jsdiv —
+  // which is also what "x = x % d" emits, so the compound and
+  // expanded forms can never disagree. Applies only where
+  // re-reading the target is side-effect-free (pyPureTarget); a
+  // target with a call in it keeps the native form. Returns the
+  // rewritten statement text, or null to keep the native form.
+  // (Nested, non-statement compound assignments are untouched:
+  // expr() still emits them natively, as before.)
+  function pyCompoundAssign(e) {
+    let target = null;
+    if (e.left.type === "Identifier" || (e.left.type === "MemberExpression" && pyPureTarget(e.left))) {
+      target = expr(e.left);
+    }
+    if (target === null) return null;
+    if (e.operator === "%=") {
+      needs.jsmod = true;
+      return target + " = __iroh_jsmod(" + target + ", " + expr(e.right) + ")";
+    }
+    needs.jsdiv = true;
+    return target + " = __iroh_jsdiv(" + target + ", " + expr(e.right) + ")";
   }
 
   function stmt(node) {
@@ -19844,7 +21778,7 @@ function makeJSEmitter(target, report, env, hints) {
               emitLine(t + " " + d.id.name + ";");
             }
           } else if (d.init.type === "ArrayExpression") {
-            let elemType = d.init.elements.length > 0 ? inferType(d.init.elements[0], ctx) : null;
+            let elemType = d.init.elements.length > 0 ? jsTypeOf(d.init.elements[0], ctx) : null;
             if (!elemType && ctx.vars[d.id.name]) {
               let vt = ctx.vars[d.id.name];
               let m = /^std::vector<(.+)>$/.exec(vt);
@@ -19868,7 +21802,7 @@ function makeJSEmitter(target, report, env, hints) {
             // `auto` deduces a string literal as const char*, which
             // breaks `+` concatenation — declare strings (and
             // vectors) with their real type.
-            let t = inferType(d.init, ctx);
+            let t = jsTypeOf(d.init, ctx);
             if (t) ctx.vars[d.id.name] = t;
             let kind;
             if (t === "std::string") {
@@ -19919,14 +21853,14 @@ function makeJSEmitter(target, report, env, hints) {
             let piece;
             if (a.type === "Literal" && a.value === null) piece = '"null"';
             else if (a.type === "Literal" && typeof a.value === "boolean") piece = a.value ? '"true"' : '"false"';
-            else if (inferType(a, ctx) === "bool") piece = "((" + expr(a) + ') ? "true" : "false")';
-            else if (inferType(a, ctx) === "double") {
+            else if (jsTypeOf(a, ctx) === "bool") piece = "((" + expr(a) + ') ? "true" : "false")';
+            else if (jsTypeOf(a, ctx) === "double") {
               // std::cout defaults to 6 significant digits ("0.3"
               // for 0.1 + 0.2); JS prints "0.30000000000000004".
               needs.jsnum = true;
               piece = "__iroh_jsnum(" + expr(a) + ")";
             }
-            else if (a.type === "ArrayExpression" || (inferType(a, ctx) || "").indexOf("std::vector<") === 0) {
+            else if (a.type === "ArrayExpression" || (jsTypeOf(a, ctx) || "").indexOf("std::vector<") === 0) {
               needs.vectorHelper = true;
               piece = null;
               emitLine("__iroh_print_vec(" + expr(a) + ");");
@@ -19943,6 +21877,13 @@ function makeJSEmitter(target, report, env, hints) {
         if (isPy && e.type === "UpdateExpression") {
           emitLine(expr(e.argument) + (e.operator === "++" ? " += 1" : " -= 1"));
           return;
+        }
+        if (isPy && e.type === "AssignmentExpression" && (e.operator === "%=" || e.operator === "/=")) {
+          let rewritten = pyCompoundAssign(e);
+          if (rewritten !== null) {
+            emitLine(rewritten);
+            return;
+          }
         }
         if (isPy) {
           let s = expr(e);
@@ -20042,7 +21983,15 @@ function makeJSEmitter(target, report, env, hints) {
           emitLine("for " + target + " in " + expr(node.right) + ":");
           emitBody(node.body.type === "BlockStatement" ? node.body : { body: [node.body] });
         } else {
-          emitLine("for (auto " + target + " : " + expr(node.right) + ") {");
+          // Amendment A6 (2026-11-22): a C++ string literal in a
+          // range-for decays to a char array INCLUDING the NUL
+          // terminator, which the source program's iterator never
+          // yields — wrap it in std::string so the walk is exact.
+          let iterText = expr(node.right);
+          if (node.right.type === "Literal" && typeof node.right.value === "string") {
+            iterText = "std::string(" + iterText + ")";
+          }
+          emitLine("for (auto " + target + " : " + iterText + ") {");
           emitBody(node.body.type === "BlockStatement" ? node.body : { body: [node.body] });
           emitLine("}");
         }
@@ -20196,6 +22145,85 @@ function makeJSEmitter(target, report, env, hints) {
   }
 
   function run(ast) {
+    if (isPy) {
+      // Top-level variable names, for the `global` computation in
+      // emitFunction: collected from the whole program up front,
+      // because functions are hoisted and emitted before the
+      // declarations they may write to.
+      pyTopVars = {};
+      pyScopeStack = [];
+      for (let ii = 0; ii < ast.body.length; ++ii) {
+        let s = ast.body[ii];
+        if (s.type === "VariableDeclaration") {
+          for (let jj = 0; jj < s.declarations.length; ++jj) {
+            let d = s.declarations[jj];
+            if (d.id && d.id.type === "Identifier") pyTopVars[d.id.name] = true;
+          }
+        }
+      }
+      // The may-double set (see pyMayDouble above): every
+      // declaration-with-initializer and every assignment to a
+      // bare name, anywhere in the program (function bodies
+      // included — the set is name-based, like pyTopVars), then a
+      // fixpoint over name-to-name copies. A "%=" or "/=" store
+      // counts unconditionally: JS "%" and "/" results are
+      // double-typed even from int operands (jsTypeOf's binary
+      // rule), which is exactly the helper-store shape — "x %= 0"
+      // leaves a float NaN in an int-evidenced variable.
+      pyMayDouble = {};
+      pyMayDoubleElem = {};
+      let stores = [];
+      (function scan(node) {
+        if (!node || typeof node.type !== "string") return;
+        if (node.type === "VariableDeclaration") {
+          for (let ii = 0; ii < node.declarations.length; ++ii) {
+            let d = node.declarations[ii];
+            if (d.id && d.id.type === "Identifier" && d.init) {
+              stores.push({ name: d.id.name, op: "=", value: d.init });
+            }
+          }
+        } else if (node.type === "AssignmentExpression" && node.left.type === "Identifier") {
+          stores.push({ name: node.left.name, op: node.operator, value: node.right });
+        } else if (node.type === "AssignmentExpression" && node.left.type === "MemberExpression" &&
+                   node.left.computed && node.left.object.type === "Identifier") {
+          stores.push({ elemOf: node.left.object.name, op: node.operator, value: node.right });
+        }
+        let keys = Object.keys(node);
+        for (let ii = 0; ii < keys.length; ++ii) {
+          let v = node[keys[ii]];
+          if (Array.isArray(v)) {
+            for (let jj = 0; jj < v.length; ++jj) scan(v[jj]);
+          } else if (v && typeof v === "object") {
+            scan(v);
+          }
+        }
+      })(ast);
+      function storeValueMayBeDouble(value) {
+        if (jsTypeOf(value, ctx) === "double") return true;
+        if (value.type === "Identifier") return !!pyMayDouble[value.name];
+        if (value.type === "MemberExpression" && value.computed && value.object.type === "Identifier") {
+          return !!pyMayDoubleElem[value.object.name];
+        }
+        return false;
+      }
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (let ii = 0; ii < stores.length; ++ii) {
+          let st = stores[ii];
+          let set = st.elemOf ? pyMayDoubleElem : pyMayDouble;
+          let key = st.elemOf || st.name;
+          if (set[key]) continue;
+          let isDouble = false;
+          if (st.op === "%=" || st.op === "/=") isDouble = true;
+          else if (storeValueMayBeDouble(st.value)) isDouble = true;
+          if (isDouble) {
+            set[key] = true;
+            grew = true;
+          }
+        }
+      }
+    }
     // Hoist top-level function declarations first (JS hoisting):
     // a call before the textual declaration works in JS, so the
     // target must define the function first too.
@@ -20214,12 +22242,86 @@ function makeJSEmitter(target, report, env, hints) {
       let header = [];
       if (needs.math) header.push("import math");
       if (needs.random) header.push("import random");
+      if (needs.sysexit) header.push("import sys");
       if (needs.jsmod) {
-        // JS % is the truncated remainder; Python % is floored.
-        // int(a / b) truncates toward zero, so this keeps ints int
-        // and floats float, matching JS output exactly.
+        // JS % is the truncated remainder (it takes the dividend's
+        // sign); Python % is floored (the divisor's sign). The old
+        // body computed the truncated form as a - int(a / b) * b,
+        // but a / b is a FLOAT division: past 2**53 the quotient
+        // loses the low bits and the "remainder" is garbage
+        // (__iroh_jsmod(10**20, 3) returned 4096; JS gives 1), and
+        // a zero divisor raised ZeroDivisionError where JS gives
+        // NaN. The body below takes Python's own % — exact for
+        // ints of any size, fmod-based for floats — and corrects
+        // the sign: a nonzero floored remainder whose sign differs
+        // from the dividend's sits exactly one divisor away from
+        // the truncated value. A zero divisor returns NaN,
+        // manufactured as inf - inf from a float overflow so that,
+        // like __iroh_jsdiv's body, every token here back-translates
+        // to JavaScript (where the same expression is also NaN) —
+        // no isinstance, no float(). An infinite divisor is the
+        // one case the correction must not touch: Python's floored
+        // form already yields +-inf there (JS returns the dividend
+        // itself), and r == r * 2 with r != 0 is true only for an
+        // infinite r, so that branch hands the dividend back.
         header.push("def __iroh_jsmod(a, b):");
-        header.push("    return a - int(a / b) * b");
+        header.push("    if b == 0:");
+        header.push("        return 1e308 * 10 - 1e308 * 10");
+        header.push("    r = a % b");
+        header.push("    if r != 0 and (r < 0) != (a < 0):");
+        header.push("        if r == r * 2:");
+        header.push("            return a");
+        header.push("        return r - b");
+        header.push("    return r");
+        header.push("");
+      }
+      if (needs.jsdiv) {
+        // JS Number -> JS-shaped quotient (A10): Python's "/" always
+        // yields a float, so an even division must come back int to
+        // print bare and stay int-exact in later arithmetic. Only an
+        // integral quotient within the safe-integer range converts
+        // (beyond it a float formats through __iroh_jsnum exactly the
+        // way JS String(v) does); anything else stays float. NaN and
+        // inf never reach int(q): a NaN fails q != q and falls straight
+        // through to return, and an inf fails the safe-range bounds,
+        // where Python's int(inf) would raise OverflowError — so the
+        // guard comes first. Every token here (a/b, !=, chained
+        // comparison, int(), ==) also back-translates to JavaScript:
+        // the JS->Python->JS round-trip property lowers this def to a
+        // working JS function (isinstance/float would not).
+        // A zero divisor no longer raises: JS gives +-Infinity (the
+        // dividend's sign) or NaN (a zero or NaN dividend), and the
+        // guard manufactures those from an overflow exactly the way
+        // __iroh_jsmod's body does (1e308 * 10 is inf; inf - inf is
+        // NaN), so every new token back-translates too. One residual:
+        // a float -0.0 divisor arriving via a variable keeps the
+        // dividend's un-flipped sign (JS: 1 / -0 is -Infinity) —
+        // Python offers no back-translatable way to observe the sign
+        // of a zero, and an int-literal -0 loses its sign at emission
+        // in both legs before any helper runs.
+        header.push("def __iroh_jsdiv(a, b):");
+        header.push("    if b == 0:");
+        header.push("        if a == 0 or a != a:");
+        header.push("            return 1e308 * 10 - 1e308 * 10");
+        header.push("        if a < 0:");
+        header.push("            return 0 - 1e308 * 10");
+        header.push("        return 1e308 * 10");
+        header.push("    q = a / b");
+        header.push("    if q != q:");
+        header.push("        return q");
+        header.push("    if -9007199254740992 <= q <= 9007199254740992:");
+        header.push("        i = int(q)");
+        header.push("        if i == q:");
+        header.push("            return i");
+        header.push("    return q");
+        header.push("");
+      }
+      if (needs.jsbool) {
+        // JS bool -> string: "true"/"false". A helper, not an inline
+        // ternary, so the double quotes never sit inside an f-string
+        // replacement field (SyntaxError on Python < 3.12, PEP 701).
+        header.push("def __iroh_jsbool(v):");
+        header.push("    return \"true\" if v else \"false\"");
         header.push("");
       }
       if (needs.jsnum) {
@@ -20268,15 +22370,6 @@ function makeJSEmitter(target, report, env, hints) {
         header.push("    return (\"-\" if neg else \"\") + out");
         header.push("");
       }
-      if (needs.jsbool) {
-        // 1.1.0 patch: JS bool -> string: "true"/"false". A helper,
-        // not an inline ternary, so the double quotes never sit
-        // inside an f-string replacement field (SyntaxError on
-        // Python < 3.12, PEP 701). Same pattern as __iroh_jsnum.
-        header.push("def __iroh_jsbool(v):");
-        header.push("    return \"true\" if v else \"false\"");
-        header.push("");
-      }
       if (needs.unsupportedHelper) {
         header.push("def _iroh_unsupported(msg):");
         header.push("    raise NotImplementedError(\"IrohRedux: \" + msg)");
@@ -20309,6 +22402,7 @@ function makeJSEmitter(target, report, env, hints) {
     if (needs.cmath) header.push("#include <cmath>");
     if (needs.algorithm) header.push("#include <algorithm>");
     if (needs.stdexcept) header.push("#include <stdexcept>");
+    if (needs.cstdlib) header.push("#include <cstdlib>");
     if (needs.vectorHelper) {
       header.push("");
       header.push("template <typename T>");
@@ -20319,6 +22413,22 @@ function makeJSEmitter(target, report, env, hints) {
       header.push("    std::cout << v[i];");
       header.push("  }");
       header.push("  std::cout << \"]\";");
+      header.push("}");
+    }
+    if (needs.jsmodassign) {
+      // __iroh_jsmodassign: "%=" on a double-typed member target
+      // (an array element). Native %= does not compile for
+      // doubles, and the plain "t = std::fmod(t, b)" rewrite
+      // would evaluate the target twice — the reference
+      // parameter binds the element after one evaluation, so
+      // a[f()] %= d runs f() once, as JS does. Returns the
+      // stored value, so the assignment keeps its expression
+      // value. <cmath> comes from needs.cmath, set at the use
+      // site alongside this flag.
+      header.push("");
+      header.push("double __iroh_jsmodassign(double& t, double b) {");
+      header.push("  t = std::fmod(t, b);");
+      header.push("  return t;");
       header.push("}");
     }
     if (needs.jsnum) {
@@ -20333,7 +22443,11 @@ function makeJSEmitter(target, report, env, hints) {
       // zeros; -6 < k <= 0 writes "0." with -k zeros; otherwise
       // exponential with a bare exponent ("1e+21", "1e-7").
       header.push("");
-      header.push("#include <cmath>");
+      // __iroh_jsnum uses std::isnan / std::isinf, so it needs
+      // <cmath> — but only if the main header did not already emit it
+      // (a program that both uses Math and prints a Number used to get
+      // the include twice).
+      if (!needs.cmath) header.push("#include <cmath>");
       header.push("#include <cstdio>");
       header.push("#include <sstream>");
       header.push("std::string __iroh_jsnum(double v) {");
@@ -20416,26 +22530,107 @@ function translateFromJS(iroh, code, to, options) {
   // Dynamic evidence: run the program through the tracer (best
   // effort — a program that throws, awaits, or imports still
   // translates statically, and the report says the evidence was
-  // unavailable). The evidence trace must not leak the program's
-  // output: translate() is a pure function, so the tracer's output
-  // is silenced for the duration. Note the program's console.log
-  // runs natively (the instrumenter does not rewrite it — Iroh.log
-  // is only the fixtures' explicit print), so the global
-  // console.log is swapped, not just Iroh.log.
+  // unavailable). 1.1.1 (M6): options.evidence: "none" skips the run
+  // entirely (static-only) — for programs with side effects, or when
+  // the caller does not want the program executed at all. The report
+  // says so, and types come from static inference or hints only.
+  let evidenceMode = options.evidence === void 0 ? "trace" : options.evidence;
+  if (evidenceMode !== "trace" && evidenceMode !== "none") {
+    throw new Error("Iroh.translate: options.evidence must be 'trace' or 'none'");
+  }
   let events = [];
+  if (evidenceMode === "none") {
+    report.notes.push("Dynamic trace evidence skipped (options.evidence: 'none'); types come from static inference or hints only.");
+  } else {
+  // The evidence trace must not leak the program's
+  // output: translate() is a pure function, so the tracer's output
+  // is silenced for the duration. Note the program's console output
+  // runs natively (the instrumenter does not rewrite it — Iroh.log
+  // is only the fixtures' explicit print), so the global console
+  // methods are swapped, not just Iroh.log. Every stdout-writing
+  // console method is silenced, not just log: console.dirxml
+  // writes straight to the stdout stream (it does not route
+  // through console.log the way table / timeEnd / count do), and
+  // process.stdout.write bypasses console entirely, so both leaked
+  // non-JSON lines into stdout ahead of the translation line
+  // (round 3.1, item 1). The rest are silenced explicitly too, so
+  // the silence does not depend on Node's internal this.log
+  // routing. console.warn / console.error / console.assert /
+  // console.trace already write to stderr, so they are left alone.
+  // process.exit is stubbed too, for the same reason: a translated
+  // BASIC program ends with process.exit(0) (its END), and the
+  // evidence trace runs the program in-process — without the stub,
+  // translating a BASIC program with END killed the host process
+  // silently (exit 0, no output, no error). The stub throws a
+  // sentinel instead; trace() attaches the events gathered before
+  // the END to the thrown error, so the evidence is kept and the
+  // program ending is not mistaken for a failure. (In a browser
+  // there is no process to stub, and a process.exit in the traced
+  // code falls through to the evidence-unavailable path.)
+  // The run below uses the internal run machinery (runInternals,
+  // the same path direct.js and synth.js use) rather than
+  // Iroh.trace(): since the item-6 extension, trace() redirects
+  // the traced program's prints to the caller's stderr — right for
+  // a library entry point, wrong here, where the contract is that
+  // evidence output is silenced entirely, on neither stream. The
+  // silencer above must stay the only output layer for this run,
+  // so the run is trace()'s own steps (create, compile, run,
+  // attach events on error, release) without its stream guard.
   let originalLog = iroh.log;
-  let originalConsoleLog = typeof console !== "undefined" ? console.log : null;
+  let stdoutConsoleMethods = ["log", "info", "debug", "dir", "dirxml", "table", "time", "timeEnd", "timeLog", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear"];
+  let originalConsoleMethods = {};
+  if (typeof console !== "undefined") {
+    for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+      let m = stdoutConsoleMethods[ii];
+      if (typeof console[m] === "function") {
+        originalConsoleMethods[m] = console[m];
+        console[m] = function() {};
+      }
+    }
+  }
+  let originalStdoutWrite = (typeof process !== "undefined" && process && process.stdout && typeof process.stdout.write === "function") ? process.stdout.write : null;
+  let originalExit = (typeof process !== "undefined" && process && typeof process.exit === "function") ? process.exit : null;
   iroh.log = function() {};
-  if (originalConsoleLog) console.log = function() {};
+  if (originalStdoutWrite) process.stdout.write = function() { return true; };
+  if (originalExit) {
+    process.exit = function(code) {
+      let err = new Error("__iroh_end");
+      err.__iroh_end = true;
+      err.__iroh_exit_code = code;
+      throw err;
+    };
+  }
   try {
-    events = iroh.trace(code).events;
+    let evidenceRun = runInternals.createTraceRun(iroh, code, {});
+    let evidenceRunner = runInternals.compileRunner(iroh, evidenceRun.stage, false);
+    try {
+      evidenceRunner(iroh);
+    } catch (e) {
+      runInternals.attachTraceEvents(e, evidenceRun.events);
+      runInternals.releaseTraceRun(iroh, evidenceRun);
+      throw e;
+    }
+    runInternals.releaseTraceRun(iroh, evidenceRun);
+    events = evidenceRun.events;
   } catch (e) {
-    report.notes.push(
-      "Dynamic trace evidence unavailable (" + (e.message || String(e)) + "); types come from static inference or hints only."
-    );
+    if (e && e.__iroh_end) {
+      events = e.events || [];
+    } else {
+      report.notes.push(
+        "Dynamic trace evidence unavailable (" + (e.message || String(e)) + "); types come from static inference or hints only."
+      );
+    }
   } finally {
     iroh.log = originalLog;
-    if (originalConsoleLog) console.log = originalConsoleLog;
+    if (typeof console !== "undefined") {
+      for (let ii = 0; ii < stdoutConsoleMethods.length; ++ii) {
+        let m = stdoutConsoleMethods[ii];
+        if (originalConsoleMethods[m]) console[m] = originalConsoleMethods[m];
+      }
+    }
+    if (originalStdoutWrite) process.stdout.write = originalStdoutWrite;
+    if (originalExit) process.exit = originalExit;
+  }
   }
   let env = buildTraceEnv(events);
   let emitter;
@@ -20496,7 +22691,7 @@ function translateFromJS(iroh, code, to, options) {
       );
     }
   }
-  // 1.1.0 patch (Fix Spec 3.7): the verify block. Only the Python
+  // 1.1.1 patch (Fix Spec 3.7): the verify block. Only the Python
   // leg is executed here; every other target records that
   // verification was not attempted, so a missing verify is never
   // mistaken for a pass (ran: null is not ran: true). A translation
@@ -20634,7 +22829,12 @@ function makePyJSEmitter(report) {
           // Python % is floored; JS % is truncated (it takes the
           // dividend's sign). The floored form below matches Python
           // for every sign combination, including negative divisors.
-          return "((" + l + " % " + r + ") + " + r + ") % " + r;
+          // The outer parentheses are load-bearing: every other
+          // BinOp case wraps its result, and without them a Mod in
+          // a tight slot regrouped — 2 ** (10 % 3) emitted
+          // (2 ** ((10 % 3) + 3) % 3), which JS parses as
+          // ((2 ** ...) % 3), evaluating to 1 where Python gives 2.
+          return "(((" + l + " % " + r + ") + " + r + ") % " + r + ")";
         }
         if (op === "Pow") return "(" + l + " ** " + r + ")";
         if (op === "FloorDiv") return "Math.floor(" + l + " / " + r + ")";
@@ -20683,7 +22883,11 @@ function makePyJSEmitter(report) {
           let lower = slice.lower ? expr(slice.lower) : "";
           let upper = slice.upper ? expr(slice.upper) : "";
           if (slice.step) return stubExpr("slice with a step");
-          return expr(node.value) + ".slice(" + lower + (upper !== "" || lower !== "" ? ", " + upper : "") + ")";
+          let base = expr(node.value);
+          if (lower !== "" && upper !== "") return base + ".slice(" + lower + ", " + upper + ")";
+          if (upper !== "") return base + ".slice(0, " + upper + ")";
+          if (lower !== "") return base + ".slice(" + lower + ")";
+          return base + ".slice()";
         }
         return expr(node.value) + "[" + expr(slice) + "]";
       }
@@ -21147,9 +23351,12 @@ function tokenizeCpp(code) {
         if (code[ii] === "+" || code[ii] === "-") ii += 1;
         while (ii < code.length && isDigit(code[ii])) ii += 1;
       }
-      // Suffixes (f, u, l, ll) are dropped — the value is what matters.
+      // Suffixes (f, u, l, ll) are consumed but excluded from the
+      // token text — the value is what matters, and Number("10u")
+      // would be NaN.
+      let numEnd = ii;
       while (ii < code.length && /[fFuUlL]/.test(code[ii])) ii += 1;
-      tokens.push({ type: "number", value: code.slice(start, ii) });
+      tokens.push({ type: "number", value: code.slice(start, numEnd) });
       continue;
     }
     if (isIdentStart(c)) {
@@ -21445,17 +23652,21 @@ function makeCppParser(code) {
     return parsePostfix();
   }
 
+  // Loosest-binding first: parseBinary(0) is the outermost level,
+  // so the table runs from || down to the multiplicative operators,
+  // matching C++ precedence (… << >> bind looser than + -, which
+  // bind looser than * / %).
   const BIN_LEVELS = [
-    ["*", "/", "%"],
-    ["+", "-"],
-    ["<<", ">>"],
-    ["<", "<=", ">", ">="],
-    ["==", "!="],
-    ["&"],
-    ["^"],
-    ["|"],
-    ["&&"],
     ["||"],
+    ["&&"],
+    ["|"],
+    ["^"],
+    ["&"],
+    ["==", "!="],
+    ["<", "<=", ">", ">="],
+    ["<<", ">>"],
+    ["+", "-"],
+    ["*", "/", "%"],
   ];
 
   function parseBinary(level) {
@@ -21876,7 +24087,10 @@ function makeCppJSEmitter(report) {
           let method = callee.property.name;
           if (method === "push_back") return obj + ".push(" + args.join(", ") + ")";
           if (method === "size") return obj + ".length";
-          if (method === "substr") return obj + ".substring(" + args.join(", ") + ")";
+          // C++ substr(pos, len) takes a LENGTH as its second
+          // argument; JS substring takes an end index. substr()
+          // matches the C++ semantics exactly.
+          if (method === "substr") return obj + ".substr(" + args.join(", ") + ")";
           return obj + "." + method + "(" + args.join(", ") + ")";
         }
         return stubExpr("call of computed callee");
@@ -21914,7 +24128,19 @@ function makeCppJSEmitter(report) {
           let name = d.id.name;
           let prefix = declared[name] ? "" : "let ";
           declared[name] = true;
-          emitLine(prefix + name + (d.init ? " = " + expr(d.init) : "") + ";");
+          let initText = "";
+          if (d.init) {
+            initText = " = " + expr(d.init);
+          } else if (node.cppType && node.cppType.indexOf("std::vector<") === 0) {
+            // A default-constructed vector is an empty container,
+            // not an undefined binding — `let xs;` would make the
+            // first push_back throw.
+            initText = " = []";
+          } else if (node.cppType === "std::string" || node.cppType === "string") {
+            // Same root cause: a default-constructed string is "".
+            initText = " = \"\"";
+          }
+          emitLine(prefix + name + initText + ";");
         }
         return;
       }
@@ -22068,9 +24294,13 @@ function translateFromCpp(code) {
   report.notes.push(
     "Static-only leg: there is no tracer for C++, so this translation uses the source alone — no runtime types, no branch evidence."
   );
-  let parser = makeCppParser(code);
   let ast;
   try {
+    // Construction tokenizes, so it belongs inside the try: a
+    // tokenizer failure (unterminated string/comment) must take the
+    // same graceful fallback as a parse failure, not escape
+    // Iroh.translate as a raw throw.
+    let parser = makeCppParser(code);
     ast = parser.parseProgram();
   } catch (e) {
     if (e instanceof CppParseError) {
@@ -22113,8 +24343,9 @@ function translateFromCpp(code) {
 //     (staticOnly: true).
 //   BASIC -> JavaScript: the BASIC parse tree (from basic.py, via
 //     python3) is walked statically (staticOnly: true). GOSUB
-//     subroutines become functions; GOTO is not in the v1 scope and
-//     is a loud stub (the pc-dispatch transform is the follow-up).
+//     subroutines become functions; a GOTO lowers through the
+//     program-counter dispatch machine (Amendment A7) — a jump into
+//     a loop body or a subroutine is a loud stub, not a guess.
 //   JavaScript -> IrohScript / BASIC: the JS emitter below walks the
 //     Acorn AST with trace evidence, the way the Python/C++ legs do
 //     (hybrid, staticOnly: false). IrohScript has no for-loop and no
@@ -22281,7 +24512,18 @@ function makeIrohAstJSEmitter(report) {
       return;
     }
     if (node.node === "Loop") {
-      stubStmt("IrohScript LOOP has no defined exit condition in IrohScript 3.0 (spec section 6 shows the form but not the termination rule)", "Loop");
+      // Amendment A2 (2026-11-21): the conditional LOOP <Bool-expr>
+      // (Amendment A1) lowers to a while loop — same test-first
+      // semantics. The legacy bare LOOP has no exit rule and stays
+      // a loud stub.
+      if (node.cond === null || node.cond === void 0) {
+        stubStmt("the legacy bare IrohScript LOOP has no exit rule (Amendment A1 kept it a run-time error), so it cannot translate; the conditional LOOP <Bool-expr> form can", "Loop");
+        return;
+      }
+      counts.loops += 1;
+      emitLine("while (" + expr(node.cond, 0) + ") {");
+      emitBlock(node.body);
+      emitLine("}");
       return;
     }
     if (node.node === "FunctionDef") {
@@ -22358,18 +24600,82 @@ function makeIrohAstJSEmitter(report) {
 // BASIC parse tree (JSON lists, from basic.py) -> JavaScript.
 // Static-only. The program is flattened into slots in line order;
 // GOSUB subroutines become hoisted functions, FOR/NEXT becomes a
-// for loop, GOTO is not in the v1 scope (the pc-dispatch transform
-// is the follow-up) and is a loud stub.
+// for loop, and a program containing a GOTO lowers its mainline
+// through the pc-dispatch machine (Amendment A7): __pc walks the
+// slots the way basic.py's interpreter walks them, one case per
+// basic block. What the machine cannot represent stays a loud stub.
 function makeBasicJSEmitter(report) {
   let lines = [];
   let indentLevel = 0;
-  let needs = { pymod: false, input: false, dim: false };
+  let needs = { pymod: false, input: false, dim: false, pending: false };
+  // Amendment A13: every complete PRINT statement (a line closed
+  // with a newline) and every END/STOP site, recorded so the
+  // __basic_tail flag can be cleared/closed once the whole program
+  // is emitted - a GOTO machine can jump back into statements that
+  // were emitted before the first trailing separator set
+  // needs.pending, so the patch must run after emission, over
+  // recorded indices, never at statement time.
+  let logSites = [];
+  let exitSites = [];
   let counts = { functions: 0, loops: 0, conditionals: 0, variables: 0, outputs: 0 };
   let declared = {};
   let dimmed = {};
   let noted = {};
   let subTargets = [];
   let stepCounter = 0;
+  // Amendment A7: pc-dispatch plan, set by run() when the program
+  // contains a GOTO. byTarget maps each GOTO target line to
+  // { slot, ok, reason }; caseStarts are the flat slots the machine
+  // opens cases at (the valid labels plus the mainline start);
+  // decls collects program-wide names for the `var` hoist (a case
+  // can be re-entered, so `let` inside the machine would redeclare).
+  let gotoPlan = null;
+  let curInSub = false;
+  // Amendment A8: BASIC has one program-wide variable namespace —
+  // basic.py's interpreter keeps a single program-wide vars dict,
+  // and a GOSUB body's variables are not private to the subroutine.
+  // A name first declared inside a subroutine body hoists to a
+  // program-level var (initialized like an untouched BASIC read:
+  // 0 for numbers, "" for string names) so the subroutine, the
+  // mainline, and the pc-dispatch machine share one binding.
+  let progDecls = [];
+  let progDeclSet = {};
+  // `kind` says why the name hoists: "sub" (Amendment A8, first
+  // declared inside a GOSUB subroutine body), "read" (Amendment A9,
+  // read before any assignment — basic.py reads an unwritten
+  // variable as 0, or "" for string names, while an undeclared
+  // JavaScript binding would crash, so the name hoists initialized
+  // the BASIC way instead), or "for" (Amendment A11, a FOR loop
+  // variable first declared inside another loop's body — the same
+  // flat rule: a block-scoped `let` there dies with a ReferenceError
+  // on a later mainline read, so it hoists too).
+  function progHoist(name, kind) {
+    if (!progDeclSet[name]) {
+      progDeclSet[name] = true;
+      progDecls.push(name);
+      if (kind === "read") {
+        noteOnce("unwritten-read:" + name, "the BASIC program reads variable '" + name + "' before any assignment (BASIC reads an unwritten variable as 0, or \"\" for string names), so the name hoists to a program-level var initialized that way");
+      } else if (kind === "for") {
+        noteOnce("for-namespace:" + name, "the BASIC program declares loop variable '" + name + "' inside another loop's body: BASIC has one program-wide variable namespace (basic.py's interpreter keeps a single program-wide vars dict), so the name hoists to a program-level var instead of a block-scoped let inside the loop body");
+      } else if (kind === "block") {
+        noteOnce("block-namespace", "the BASIC program declares a variable inside a loop or IF body: BASIC has one program-wide variable namespace (basic.py's interpreter keeps a single program-wide vars dict), so the declaration hoists to a program-level var and the site becomes a bare assignment instead of a block-scoped let inside the block");
+      } else {
+        noteOnce("sub-namespace", "the BASIC program declares a variable inside a GOSUB subroutine: BASIC has one program-wide variable namespace (basic.py's interpreter keeps a single program-wide vars dict), so the declaration hoists to a program-level var shared with the mainline instead of a function-scoped let");
+      }
+    }
+  }
+  // Does the expression read `name`? Walks the BASIC expression
+  // tuples exactly (["var", name], ["bin", op, l, r], ["un", op,
+  // x], ["arr", name, [idx...]]) — never a regex over emitted
+  // text, so a name like X never matches a read of X$.
+  function readsName(node, name) {
+    if (!node || !Array.isArray(node)) return false;
+    if (node[0] === "var" && node[1] === name) return true;
+    for (let ii = 0; ii < node.length; ++ii) {
+      if (Array.isArray(node[ii]) && readsName(node[ii], name)) return true;
+    }
+    return false;
+  }
   function indentStr() { return "  ".repeat(indentLevel); }
   function emitLine(text) { lines.push(indentStr() + text); }
   function noteOnce(key, text) {
@@ -22379,6 +24685,20 @@ function makeBasicJSEmitter(report) {
     markUnsupported(report, construct, detail);
     emitLine("throw new Error(" + JSON.stringify("IrohRedux: " + detail) + ");");
   }
+  // Declaration sites in dispatch mode: the machine can re-enter a
+  // case, so main-flow declarations hoist as `var` ahead of it and
+  // the site itself becomes a bare assignment. Subroutine bodies
+  // write the program-wide namespace (Amendment A8): a name first
+  // declared in a subroutine hoists to a program-level var, and the
+  // site becomes a bare assignment against that shared binding.
+  function dispatchDecl() {
+    return !!gotoPlan && !curInSub;
+  }
+  function hoistDecl(name) {
+    // A program-level hoist (Amendment A8) already places the name
+    // in scope for the machine, so the machine needs no var of its own.
+    if (gotoPlan && !curInSub && !progDeclSet[name]) gotoPlan.decls.push(name);
+  }
   let BIN_PREC = { OR: 1, AND: 2, "=": 3, "<>": 3, "<": 3, "<=": 3, ">": 3, ">=": 3, "+": 4, "-": 4, "*": 5, "/": 5, "%": 5 };
   function exprPrec(node) {
     if (!node || !Array.isArray(node)) return 7;
@@ -22386,13 +24706,25 @@ function makeBasicJSEmitter(report) {
     if (node[0] === "un") return 6;
     return 7;
   }
-  function expr(node, parentPrec) {
+  function expr(node, parentPrec, valueCtx) {
+    if (valueCtx === undefined) valueCtx = true;
     if (!node || !Array.isArray(node)) return "undefined";
     let prec = exprPrec(node);
     let out = "";
     if (node[0] === "num" || node[0] === "str") {
       out = JSON.stringify(node[1]);
     } else if (node[0] === "var") {
+      // Amendment A9: a read of a name that has no declaration yet
+      // is a read of an unwritten BASIC variable (0, or "" for a
+      // string name): hoist it program-level instead of emitting a
+      // reference to a binding that does not exist in the lowered
+      // JavaScript. Marking it declared keeps a later LET a bare
+      // assignment against the hoisted var (a `let` there would
+      // redeclare the program-level `var` in the same scope).
+      if (!declared[node[1]] && !dimmed[node[1]]) {
+        declared[node[1]] = true;
+        progHoist(node[1], "read");
+      }
       out = node[1];
     } else if (node[0] === "arr") {
       if (!dimmed[node[1]]) {
@@ -22406,14 +24738,51 @@ function makeBasicJSEmitter(report) {
       let op = node[1];
       if (op === "%") {
         needs.pymod = true;
-        out = "__iroh_pymod(" + expr(node[2], 7) + ", " + expr(node[3], 7) + ")";
+        out = "__iroh_pymod(" + expr(node[2], 7, true) + ", " + expr(node[3], 7, true) + ")";
+      } else if (op === "AND" || op === "OR") {
+        // Amendment A13: an AND/OR in value position emits as a
+        // 1/0 ternary - BASIC's boolean is a number (basic.py
+        // formats True as "1"), while JavaScript && / || return
+        // the OPERAND and print it verbatim. Operands stay
+        // truthiness (not value) context, so comparisons need no
+        // extra wrap.
+        let jsOp = op === "AND" ? "&&" : "||";
+        let raw = expr(node[2], prec, false) + " " + jsOp + " " + expr(node[3], prec + 1, false);
+        if (valueCtx) {
+          noteOnce("basic-bool-1-0", "the BASIC program stores or prints a boolean value (a comparison, AND, OR or NOT result): BASIC boolean values print as 1/0 (basic.py's format_value prints True as \"1\"), so the emitted expression is a ternary to 1/0 instead of a raw JavaScript true/false");
+          out = "((" + raw + ") ? 1 : 0)";
+        } else {
+          out = raw;
+        }
       } else {
-        let map = { "=": "===", "<>": "!==", AND: "&&", OR: "||" };
+        let map = { "=": "===", "<>": "!==", "<": "<", "<=": "<=", ">": ">", ">=": ">=" };
         let jsOp = map[op] || op;
-        out = expr(node[2], prec) + " " + jsOp + " " + expr(node[3], prec + 1);
+        // Amendment A13: comparisons feed their operands as values
+        // (basic.py compares with ==, where True == 1, so a nested
+        // boolean must emit as its 1/0 number for ===), and the
+        // comparison itself wraps 1/0 in value position.
+        let raw = expr(node[2], prec, true) + " " + jsOp + " " + expr(node[3], prec + 1, true);
+        if (valueCtx && (op === "=" || op === "<>" || op === "<" || op === "<=" || op === ">" || op === ">=")) {
+          noteOnce("basic-bool-1-0", "the BASIC program stores or prints a boolean value (a comparison, AND, OR or NOT result): BASIC boolean values print as 1/0 (basic.py's format_value prints True as \"1\"), so the emitted expression is a ternary to 1/0 instead of a raw JavaScript true/false");
+          out = "((" + raw + ") ? 1 : 0)";
+        } else {
+          out = raw;
+        }
       }
     } else if (node[0] === "un") {
-      out = (node[1] === "NOT" ? "!" : "-") + expr(node[2], 6);
+      if (node[1] === "NOT") {
+        // Amendment A13: NOT is boolean-producing like a comparison
+        // - its operand is consumed for truthiness only.
+        let raw = "!" + expr(node[2], 6, false);
+        if (valueCtx) {
+          noteOnce("basic-bool-1-0", "the BASIC program stores or prints a boolean value (a comparison, AND, OR or NOT result): BASIC boolean values print as 1/0 (basic.py's format_value prints True as \"1\"), so the emitted expression is a ternary to 1/0 instead of a raw JavaScript true/false");
+          out = "((" + raw + ") ? 1 : 0)";
+        } else {
+          out = raw;
+        }
+      } else {
+        out = "-" + expr(node[2], 6, true);
+      }
     } else {
       markUnsupported(report, "expression", "expression '" + node[0] + "' is not in the v1 scope");
       out = "(function() { throw new Error(" + JSON.stringify("IrohRedux: expression '" + node[0] + "' is not in the v1 scope") + "); })()";
@@ -22423,17 +24792,28 @@ function makeBasicJSEmitter(report) {
   }
   function emitPrint(items) {
     counts.outputs += 1;
-    if (!items || items.length === 0) { emitLine("console.log();"); return; }
+    if (!items || items.length === 0) { logSites.push(lines.length); emitLine("console.log();"); return; }
     let parts = [];
     let trailing = false;
     for (let ii = 0; ii < items.length; ++ii) {
       let item = items[ii];
       let sep = item.length > 1 ? item[1] : null;
-      parts.push(expr(item[0], 0));
+      let piece = expr(item[0], 0);
+      // Amendment A13: the items join into ONE JavaScript "+"
+      // expression, so a non-first item with a top-level + or -
+      // would fold into the string concatenation print by print;
+      // it emits parenthesized so it adds up first.
+      if (parts.length > 0 && exprPrec(item[0]) === 4) {
+        noteOnce("print-glue-prec", "the PRINT statement glues its values into one line, and a following + or - item would fold into the JavaScript string concatenation instead of adding up first; the item emits parenthesized so JavaScript folds it as one value");
+        piece = "(" + piece + ")";
+      }
+      parts.push(piece);
       if (sep === ";") { parts.push('""'); trailing = true; }
       else if (sep === ",") {
-        noteOnce("print-zone", "PRINT with ',' moves to the next print zone (14 columns); translated as a tab.");
-        parts.push('"\\t"');
+        // Amendment A13: basic.py's ',' appends ONE space to the
+        // pending line, not a print-zone tab.
+        noteOnce("print-zone", "PRINT with ',' separates values with one space (basic.py appends a single space after a comma-separated value); translated as a space.");
+        parts.push('" "');
         trailing = true;
       } else {
         trailing = false;
@@ -22441,9 +24821,15 @@ function makeBasicJSEmitter(report) {
     }
     let joined = parts.join(" + ");
     if (trailing) {
-      noteOnce("print-trailing", "PRINT with a trailing separator writes without a newline (process.stdout.write, Node-only).");
-      emitLine("process.stdout.write(" + joined + ");");
+      // Amendment A13: the interpreter keeps a pending output
+      // buffer that the next PRINT closes and the end of the run
+      // flushes; the write stays immediate (byte order matches)
+      // and a line-open flag carries the run-end newline.
+      needs.pending = true;
+      noteOnce("print-trailing", "PRINT with a trailing separator holds its text on an open line instead of printing a newline (basic.py keeps a pending output buffer that the next PRINT closes or the end of the run flushes); translated as a process.stdout.write plus a line-open flag closed at the next PRINT or at END (Node-only).");
+      emitLine("process.stdout.write(" + joined + "); __basic_tail = true;");
     } else {
+      logSites.push(lines.length);
       emitLine("console.log(" + joined + ");");
     }
   }
@@ -22452,6 +24838,7 @@ function makeBasicJSEmitter(report) {
   // `isFlat` is true when `items` is the program's flat slot array
   // (so subroutine ranges are skipped there, never inside a branch).
   function emitSeq(items, from, to, subRanges, inSub, isFlat) {
+    curInSub = inSub;
     let ii = from;
     while (ii < to) {
       if (isFlat) {
@@ -22467,7 +24854,18 @@ function makeBasicJSEmitter(report) {
       if (kind === "rem") { ii += 1; continue; }
       if (kind === "let") {
         counts.variables += 1;
-        if (!declared[s[1]]) { declared[s[1]] = true; emitLine("let " + s[1] + " = " + expr(s[2], 0) + ";"); }
+        hoistDecl(s[1]);
+        if (!declared[s[1]]) {
+          declared[s[1]] = true;
+          // Amendment A9: LET A = A + 1 reads A before the lowered
+          // binding has a value; basic.py reads the unwritten A as
+          // 0 (or ""), so hoist it like any unwritten read instead
+          // of emitting the TDZ-crashing `let A = A + 1`.
+          if (curInSub) progHoist(s[1], "sub");
+          else if (indentLevel > 0 && !dispatchDecl()) progHoist(s[1], "block");
+          else if (readsName(s[2], s[1])) progHoist(s[1], "read");
+          emitLine((dispatchDecl() || progDeclSet[s[1]] ? "" : "let ") + s[1] + " = " + expr(s[2], 0) + ";");
+        }
         else emitLine(s[1] + " = " + expr(s[2], 0) + ";");
         ii += 1;
         continue;
@@ -22489,7 +24887,13 @@ function makeBasicJSEmitter(report) {
         needs.dim = true;
         let fill = s[1].charAt(s[1].length - 1) === "$" ? '""' : "0";
         let sizes = s[2].map(function(e) { return expr(e, 0); }).join(", ");
-        if (!declared[s[1]]) { declared[s[1]] = true; emitLine("let " + s[1] + " = __basic_dim([" + sizes + "], " + fill + ");"); }
+        hoistDecl(s[1]);
+        if (!declared[s[1]]) {
+          declared[s[1]] = true;
+          if (curInSub) progHoist(s[1], "sub");
+          else if (indentLevel > 0 && !dispatchDecl()) progHoist(s[1], "block");
+          emitLine((dispatchDecl() || progDeclSet[s[1]] ? "" : "let ") + s[1] + " = __basic_dim([" + sizes + "], " + fill + ");");
+        }
         else emitLine(s[1] + " = __basic_dim([" + sizes + "], " + fill + ");");
         ii += 1;
         continue;
@@ -22500,12 +24904,27 @@ function makeBasicJSEmitter(report) {
         for (let jj = 0; jj < s[2].length; ++jj) {
           let name = s[2][jj];
           let prompt = jj === 0 ? s[1] : null;
+          // Amendment A13: basic.py buffers an INPUT prompt in the
+          // pending line (closed by the next PRINT or at the end of
+          // the run), so a prompted INPUT opens a line too.
+          if (jj === 0 && prompt !== null) needs.pending = true;
           let call = "__basic_input(" + (prompt === null ? "null" : JSON.stringify(prompt)) + ")";
+          hoistDecl(name);
           if (name.charAt(name.length - 1) === "$") {
-            if (!declared[name]) { declared[name] = true; emitLine("let " + name + " = " + call + ";"); }
+            if (!declared[name]) {
+              declared[name] = true;
+              if (curInSub) progHoist(name, "sub");
+              else if (indentLevel > 0 && !dispatchDecl()) progHoist(name, "block");
+              emitLine((dispatchDecl() || progDeclSet[name] ? "" : "let ") + name + " = " + call + ";");
+            }
             else emitLine(name + " = " + call + ";");
           } else {
-            if (!declared[name]) { declared[name] = true; emitLine("let " + name + " = Number(" + call + ");"); }
+            if (!declared[name]) {
+              declared[name] = true;
+              if (curInSub) progHoist(name, "sub");
+              else if (indentLevel > 0 && !dispatchDecl()) progHoist(name, "block");
+              emitLine((dispatchDecl() || progDeclSet[name] ? "" : "let ") + name + " = Number(" + call + ");");
+            }
             else emitLine(name + " = Number(" + call + ");");
           }
         }
@@ -22515,7 +24934,7 @@ function makeBasicJSEmitter(report) {
       }
       if (kind === "if") {
         counts.conditionals += 1;
-        emitLine("if (" + expr(s[1], 0) + ") {");
+        emitLine("if (" + expr(s[1], 0, false) + ") {");
         indentLevel += 1;
         emitStmtList(s[2], subRanges, inSub);
         indentLevel -= 1;
@@ -22546,7 +24965,29 @@ function makeBasicJSEmitter(report) {
           continue;
         }
         let varName = s[1];
-        if (!declared[varName]) { declared[varName] = true; emitLine("let " + varName + ";"); }
+        hoistDecl(varName);
+        if (!declared[varName]) {
+          declared[varName] = true;
+          // Amendment A9: FOR I = I TO 2 reads the loop variable
+          // before it holds its first value (basic.py reads it as
+          // 0, or ""); hoist it instead of the undefined-valued
+          // `let I;`, which ran zero passes instead of basic's.
+          if (curInSub) progHoist(varName, "sub");
+          // Amendment A11: a FOR nested inside another loop's body
+          // must not leave a block-scoped `let` there — the flat vars
+          // dict lets a later line read the loop variable after the
+          // loops (PRINT I; J), and a let inside the outer body dies
+          // with a ReferenceError. The same hoist as the unwritten
+          // read (initialized 0, or "" for string names), and it
+          // subsumes the A9 read case for a nested self-referential
+          // bound (FOR J = J TO 2): the hoisted init is the value.
+          // The GOTO dispatch machine is exempt (dispatchDecl): its
+          // hoistDecl already places every main-flow FOR var at
+          // machine level, so a second hoist would churn bytes.
+          else if (indentLevel > 0 && !dispatchDecl()) progHoist(varName, "for");
+          else if (readsName(s[2], varName) || readsName(s[3], varName) || readsName(s[4], varName)) progHoist(varName, "read");
+          emitLine((dispatchDecl() || progDeclSet[varName] ? "" : "let ") + varName + ";");
+        }
         let stepExpr = s[4] === null || s[4] === void 0 ? "1" : expr(s[4], 0);
         let stepVal = s[4] === null || s[4] === void 0 ? 1 : (s[4][0] === "num" ? s[4][1] : null);
         let stepIsLiteral = stepVal !== null;
@@ -22559,7 +25000,14 @@ function makeBasicJSEmitter(report) {
           stepName = "__basic_step_" + stepCounter;
           test = "(" + stepName + " >= 0 ? " + varName + " <= " + expr(s[3], 0) + " : " + varName + " >= " + expr(s[3], 0) + ")";
         }
-        if (!stepIsLiteral) emitLine("let " + stepName + " = " + stepExpr + ";");
+        if (!stepIsLiteral) {
+          hoistDecl(stepName);
+          if (!declared[stepName]) {
+            declared[stepName] = true;
+            if (curInSub) progHoist(stepName, "sub");
+          }
+          emitLine((dispatchDecl() || progDeclSet[stepName] ? "" : "let ") + stepName + " = " + stepExpr + ";");
+        }
         emitLine("for (" + varName + " = " + expr(s[2], 0) + "; " + test + "; " + varName + " += " + (stepIsLiteral ? stepExpr : stepName) + ") {");
         indentLevel += 1;
         emitSeq(items, ii + 1, nextIdx, subRanges, inSub, isFlat);
@@ -22573,6 +25021,41 @@ function makeBasicJSEmitter(report) {
         ii += 1;
         continue;
       }
+      if (kind === "while") {
+        // Amendment A4 (2026-11-21): WHILE/WEND lowers to a
+        // JavaScript while, mirroring the FOR/NEXT pairing — the
+        // depth-matching walk finds the WEND, the body emits
+        // between the slots, and a WEND with no WHILE is a loud
+        // stub one case down. Both are test-first, so the
+        // semantics carry over unchanged.
+        counts.loops += 1;
+        let depth = 1;
+        let wendIdx = -1;
+        for (let jj = ii + 1; jj < to; ++jj) {
+          if (items[jj].stmt[0] === "while") depth += 1;
+          if (items[jj].stmt[0] === "wend") {
+            depth -= 1;
+            if (depth === 0) { wendIdx = jj; break; }
+          }
+        }
+        if (wendIdx === -1) {
+          stubStmt("WHILE has no matching WEND in the v1 scope", "WhileStatement");
+          ii += 1;
+          continue;
+        }
+        emitLine("while (" + expr(s[1], 0, false) + ") {");
+        indentLevel += 1;
+        emitSeq(items, ii + 1, wendIdx, subRanges, inSub, isFlat);
+        indentLevel -= 1;
+        emitLine("}");
+        ii = wendIdx + 1;
+        continue;
+      }
+      if (kind === "wend") {
+        stubStmt("WEND without a matching WHILE", "WhileStatement");
+        ii += 1;
+        continue;
+      }
       if (kind === "gosub") {
         if (!(s[1] in subRanges)) {
           stubStmt("GOSUB target line " + s[1] + " does not exist", "GOSUB");
@@ -22583,7 +25066,24 @@ function makeBasicJSEmitter(report) {
         continue;
       }
       if (kind === "goto") {
-        stubStmt("GOTO line " + s[1] + " is not in the v1 scope (the pc-dispatch transform is the follow-up)", "GOTO");
+        // Amendment A7 (2026-11-22): a GOTO lowers through the
+        // program-counter dispatch machine (a __pcw while/switch),
+        // the transform the v1 stub always named as the follow-up.
+        // The plan is computed in run(): anything the machine
+        // cannot represent (a jump into a loop body or a GOSUB
+        // subroutine) stays a loud stub, never a silent guess.
+        if (gotoPlan && !inSub) {
+          let ti = gotoPlan.byTarget[s[1]];
+          if (ti && ti.ok) {
+            emitLine("__pc = " + ti.slot + "; continue __pcw;");
+            return to; // dead code after an unconditional jump in this range
+          }
+          stubStmt(ti ? ti.reason : "GOTO line " + s[1] + " is not in the v1 scope", "GOTO");
+        } else if (gotoPlan && inSub) {
+          stubStmt("a GOTO inside a GOSUB subroutine is not in the v1 scope (it cannot leave the subroutine)", "GOTO");
+        } else {
+          stubStmt("GOTO line " + s[1] + " is not in the v1 scope (the pc-dispatch transform is the follow-up)", "GOTO");
+        }
         ii += 1;
         continue;
       }
@@ -22594,6 +25094,7 @@ function makeBasicJSEmitter(report) {
         continue;
       }
       if (kind === "end" || kind === "stop") {
+        exitSites.push(lines.length);
         emitLine("process.exit(0);");
         ii += 1;
         continue;
@@ -22607,6 +25108,128 @@ function makeBasicJSEmitter(report) {
     let items = [];
     for (let ii = 0; ii < stmts.length; ++ii) items.push({ stmt: stmts[ii] });
     emitSeq(items, 0, items.length, subRanges, inSub, false);
+  }
+  // -------------------------------------------------- A7 pc-dispatch
+  // A GOTO statement can appear as a top-level slot ("goto", n) or
+  // as the IF shortcut (if, cond, [("goto", n)], null); nested IF
+  // parts can carry the shortcut too, so the scan recurses.
+  function collectIfGotos(stmts, acc) {
+    if (!stmts) return acc;
+    for (let ii = 0; ii < stmts.length; ++ii) {
+      let st = stmts[ii];
+      if (!st) continue;
+      if (st[0] === "goto") acc.push(st[1]);
+      if (st[0] === "if") { collectIfGotos(st[2], acc); collectIfGotos(st[3], acc); }
+    }
+    return acc;
+  }
+  function makeGotoPlan(flat, lineMap, subRanges) {
+    let targets = [];
+    for (let ii = 0; ii < flat.length; ++ii) {
+      if (flat[ii].stmt[0] === "goto") targets.push(flat[ii].stmt[1]);
+      if (flat[ii].stmt[0] === "if") { collectIfGotos(flat[ii].stmt[2], targets); collectIfGotos(flat[ii].stmt[3], targets); }
+    }
+    if (targets.length === 0) return null;
+    let subs = Object.keys(subRanges).map(function(k) { return subRanges[k]; });
+    // Loop pairs, the way basic.py's load() pairs FOR/NEXT and
+    // WHILE/WEND by nesting. A jump target inside a pair's body
+    // (after the header, through the NEXT/WEND) is not
+    // representable — the body lowers to structured JavaScript —
+    // so it stays a loud stub.
+    let pairs = [];
+    let fstack = [];
+    let wstack = [];
+    for (let ii = 0; ii < flat.length; ++ii) {
+      let k = flat[ii].stmt[0];
+      if (k === "for") fstack.push(ii);
+      else if (k === "next" && fstack.length) pairs.push([fstack.pop(), ii]);
+      else if (k === "while") wstack.push(ii);
+      else if (k === "wend" && wstack.length) pairs.push([wstack.pop(), ii]);
+    }
+    let byTarget = {};
+    let caseSet = {};
+    for (let ii = 0; ii < targets.length; ++ii) {
+      let t = targets[ii];
+      if (byTarget[t] !== void 0) continue;
+      let slot = lineMap[t];
+      if (slot === void 0) {
+        byTarget[t] = { slot: -1, ok: false, reason: "GOTO line " + t + " does not exist" };
+        continue;
+      }
+      let inSub = false;
+      for (let kk = 0; kk < subs.length; ++kk) {
+        if (slot >= subs[kk].start && slot < subs[kk].end) { inSub = true; break; }
+      }
+      if (inSub) {
+        byTarget[t] = { slot: slot, ok: false, reason: "a GOTO cannot target line " + t + " because the GOSUB subroutine lives there (subroutines lower to functions, so the line cannot be jumped into in the v1 scope)" };
+        continue;
+      }
+      let inBody = false;
+      for (let kk = 0; kk < pairs.length; ++kk) {
+        if (slot > pairs[kk][0] && slot <= pairs[kk][1]) { inBody = true; break; }
+      }
+      if (inBody) {
+        byTarget[t] = { slot: slot, ok: false, reason: "a GOTO cannot target line " + t + " inside a loop body in the v1 scope (the body lowers to structured JavaScript; entering it without the loop header is not representable)" };
+        continue;
+      }
+      byTarget[t] = { slot: slot, ok: true };
+      caseSet[slot] = true;
+    }
+    // The machine's first case is the first main-flow slot (the
+    // sub-ranges are hoisted functions above it).
+    let mainStart = 0;
+    for (; mainStart < flat.length; ++mainStart) {
+      let inside = false;
+      for (let kk = 0; kk < subs.length; ++kk) {
+        if (mainStart >= subs[kk].start && mainStart < subs[kk].end) { inside = true; break; }
+      }
+      if (!inside) break;
+    }
+    let caseStarts = Object.keys(caseSet).map(Number).sort(function(a, b) { return a - b; });
+    for (let ii = caseStarts.length - 1; ii >= 0; --ii) if (caseStarts[ii] === mainStart) caseStarts.splice(ii, 1);
+    caseStarts.unshift(mainStart);
+    return { byTarget: byTarget, caseStarts: caseStarts, decls: [] };
+  }
+  function emitDispatch(flat, subRanges, plan) {
+    if (plan.declSpliceAt === void 0) plan.declSpliceAt = lines.length;
+    emitLine("// pc-dispatch machine (Amendment A7): __pc walks the flat line slots, the way");
+    emitLine("// basic.py's interpreter does; a GOTO is a jump of __pc, nothing more.");
+    emitLine("var __pc = " + plan.caseStarts[0] + ";");
+    emitLine("__pcw: while (true) {");
+    indentLevel += 1;
+    emitLine("switch (__pc) {");
+    indentLevel += 1;
+    for (let ii = 0; ii < plan.caseStarts.length; ++ii) {
+      let start = plan.caseStarts[ii];
+      let next = ii + 1 < plan.caseStarts.length ? plan.caseStarts[ii + 1] : flat.length;
+      let cmt = (flat[start].line !== null && flat[start].line !== void 0) ? "  // line " + flat[start].line : "";
+      emitLine("case " + start + ":" + cmt);
+      emitSeq(flat, start, next, subRanges, false, true);
+      if (ii + 1 < plan.caseStarts.length) emitLine("__pc = " + next + "; continue __pcw;");
+      else emitLine("break __pcw;");
+    }
+    emitLine("default: break __pcw;");
+    indentLevel -= 1;
+    emitLine("}");
+    indentLevel -= 1;
+    emitLine("}");
+    // Hoist the machine's declarations ahead of it: a case can be
+    // re-entered, and a `let` inside the machine would redeclare.
+    let seen = {};
+    let decls = [];
+    for (let ii = 0; ii < plan.decls.length; ++ii) {
+      let n = plan.decls[ii];
+      if (!seen[n]) { seen[n] = true; decls.push("var " + n + ";"); }
+    }
+    if (decls.length > 0) {
+      // Amendment A13: this splice shifts every machine-emitted line
+      // after declSpliceAt, so the recorded PRINT/exit sites (which
+      // FINALIZE rewrites by index) shift with it.
+      let at = plan.declSpliceAt;
+      lines.splice.apply(lines, [at, 0].concat(decls));
+      for (let ii = 0; ii < logSites.length; ++ii) if (logSites[ii] >= at) logSites[ii] += decls.length;
+      for (let ii = 0; ii < exitSites.length; ++ii) if (exitSites[ii] >= at) exitSites[ii] += decls.length;
+    }
   }
   function run(prog) {
     let flat = [];
@@ -22637,6 +25260,13 @@ function makeBasicJSEmitter(report) {
       subRanges[target] = { start: start, end: end };
       counts.functions += 1;
     }
+    // Amendment A7 (2026-11-22): the plan is computed before any
+    // emission (a GOTO inside a subroutine body reports against
+    // the plan too), and the interpreter is a pc machine — basic.py
+    // walks _slots with pc arithmetic — so the machine mirrors it:
+    // one case per basic block, a case start exactly at every valid
+    // GOTO target's line slot, __pc the program counter.
+    gotoPlan = makeGotoPlan(flat, lineMap, subRanges);
     for (let ii = 0; ii < gosubTargets.length; ++ii) {
       let target = gosubTargets[ii];
       let range = subRanges[target];
@@ -22649,9 +25279,39 @@ function makeBasicJSEmitter(report) {
     }
     if (gosubTargets.length > 0) lines.push("");
     subTargets = gosubTargets;
+    if (gotoPlan) {
+      noteOnce("goto-dispatch", "the BASIC program uses GOTO: the mainline lowers to a program-counter dispatch machine (a __pcw while/switch on __pc); a jump into a loop body or a GOSUB subroutine, a GOTO inside a subroutine, and a GOTO to an undefined line stay loud stubs in the v1 scope");
+      emitDispatch(flat, subRanges, gotoPlan);
+    } else {
     // Mainline: one pass over the flat slots; emitSeq skips the
     // subroutine ranges itself.
-    emitSeq(flat, 0, flat.length, subRanges, false, true);
+      emitSeq(flat, 0, flat.length, subRanges, false, true);
+    }
+    // Amendment A13: close every recorded line at END/STOP (the
+    // interpreter flushes its pending buffer at the end of the
+    // run), or - when the program never ends explicitly - at the
+    // very end. This runs BEFORE the progDecls splice so recorded
+    // indices still point at their statements, and over recorded
+    // sites so GOTO machines that jump back into earlier PRINTs
+    // keep the flag bookkeeping exact.
+    if (needs.pending) {
+      for (let ii = 0; ii < logSites.length; ++ii) lines[logSites[ii]] += " __basic_tail = false;";
+      for (let ii = 0; ii < exitSites.length; ++ii) lines[exitSites[ii]] = lines[exitSites[ii]].replace("process.exit(0);", "if (__basic_tail) process.stdout.write(\"\\n\"); process.exit(0);");
+      if (exitSites.length === 0) lines.push("if (__basic_tail) process.stdout.write(\"\\n\");");
+    }
+    // Amendment A8: hoist subroutine-declared names ahead of
+    // everything (sub functions included) as program-level vars,
+    // initialized like an untouched BASIC read (0, or "" for
+    // string names) so both the subroutines and the mainline see
+    // the same binding.
+    if (progDecls.length > 0) {
+      let hoistVar = [];
+      for (let ii = 0; ii < progDecls.length; ++ii) {
+        let n = progDecls[ii];
+        hoistVar.push("var " + n + " = " + (n.charAt(n.length - 1) === "$" ? '""' : "0") + ";");
+      }
+      lines.splice(0, 0, hoistVar.join("\n"), "");
+    }
     let header = [];
     if (needs.pymod) {
       header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
@@ -22670,7 +25330,11 @@ function makeBasicJSEmitter(report) {
       header.push("var __basic_input_lines = null;");
       header.push("var __basic_input_at = 0;");
       header.push("function __basic_input(prompt) {");
-      header.push("  if (prompt) process.stdout.write(prompt);");
+      if (needs.pending) {
+        header.push("  if (prompt) { process.stdout.write(prompt); __basic_tail = true; }");
+      } else {
+        header.push("  if (prompt) process.stdout.write(prompt);");
+      }
       header.push("  if (__basic_input_lines === null) {");
       header.push("    __basic_input_lines = require(\"fs\").readFileSync(0, \"utf8\").split(\"\\n\");");
       header.push("  }");
@@ -22679,6 +25343,10 @@ function makeBasicJSEmitter(report) {
       header.push("}");
       header.push("");
       noteOnce("input-node", "INPUT in translated JavaScript reads stdin with require(\"fs\") (Node-only).");
+    }
+    if (needs.pending) {
+      header.push("var __basic_tail = false;");
+      header.push("");
     }
     return { text: header.concat(lines).join("\n") + "\n", counts: counts };
   }
@@ -22714,7 +25382,7 @@ function finishSourceLeg(report, c) {
     report.clean.push({ construct: "variables", count: c.variables, detail: "variable declarations translated" });
   }
   if (c.loops > 0) {
-    report.clean.push({ construct: "loops", count: c.loops, detail: "for loops translated" });
+    report.clean.push({ construct: "loops", count: c.loops, detail: "loops translated" });
   }
   if (c.conditionals > 0) {
     report.clean.push({ construct: "conditionals", count: c.conditionals, detail: "if statements translated" });
@@ -22754,11 +25422,66 @@ function makeIrohJSEmitter(target, report, env, hints) {
   let indentLevel = 0;
   let counts = { functions: 0, loops: 0, conditionals: 0, variables: 0, outputs: 0 };
   let declared = {};
+  // Amendment A6 (2026-11-22): BASIC only. When a declaration lowers
+  // to DIM, remember the literal's element count: a for-of over that
+  // variable can then walk 0..n-1 exactly (the bootstrap BASIC has no
+  // LEN at runtime, so the length must be a translate-time fact). A
+  // plain re-assignment or a non-array re-declaration of the name
+  // drops the entry, so the fact can never go stale.
+  let arrayLens = {};
   let noted = {};
   let ctx = { vars: {} };
   for (let k in env.vars) ctx.vars[k] = env.vars[k].type;
   if (hints && hints.variables) {
     for (let k in hints.variables) ctx.vars[k] = hints.variables[k];
+  }
+  // Amendment A5 (2026-11-22): the do-while flag lowering mints one
+  // fresh Bool variable per do-while loop (neither target has a
+  // post-test loop, so the loop guard is rewritten from the real
+  // test at the end of every body pass). The name is minted against
+  // the program's own identifier set, which run() collects first,
+  // so it can never collide with a user name, and it stays
+  // deterministic for the same program.
+  let doWhileFlagCounter = 0;
+  let programNames = {};
+  // Amendment A6 (2026-11-22): for-of minted helpers (the hoisted
+  // array for an inline literal, and the FOR/NEXT index) use the same
+  // collision-proof scheme as the A5 flags: minted against the
+  // program's full identifier set, deterministic for the same
+  // program.
+  let forOfCounter = 0;
+  function collectNames(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (let ii = 0; ii < node.length; ++ii) collectNames(node[ii]);
+      return;
+    }
+    if (node.type === "Identifier") programNames[node.name] = true;
+    let keys = Object.keys(node);
+    for (let ii = 0; ii < keys.length; ++ii) {
+      let v = node[keys[ii]];
+      if (v && typeof v === "object") collectNames(v);
+    }
+  }
+  function mintForOfName(kind) {
+    while (true) {
+      forOfCounter += 1;
+      let name = "__for_of_" + kind + "_" + forOfCounter;
+      if (!programNames[name]) {
+        programNames[name] = true;
+        return name;
+      }
+    }
+  }
+  function mintDoWhileFlag() {
+    while (true) {
+      doWhileFlagCounter += 1;
+      let name = "__do_while_flag_" + doWhileFlagCounter;
+      if (!programNames[name]) {
+        programNames[name] = true;
+        return name;
+      }
+    }
   }
   function indentStr() { return "  ".repeat(indentLevel); }
   function emitLine(text) { lines.push(indentStr() + text); }
@@ -22787,10 +25510,29 @@ function makeIrohJSEmitter(target, report, env, hints) {
   function basicQuote(s) {
     return '"' + String(s).replace(/"/g, '""') + '"';
   }
-  function irohTypeOf(node) {
+  // This emitter's view of inferType, with one local carve-out:
+  // a "%" of two ints is typed Int here, not Float. inferType types
+  // it "double" for the JS emitters' boundaries (JS % can yield NaN
+  // from integer operands, and only the double formatting path
+  // spells NaN the JS way), but in IrohScript/BASIC % is an integer
+  // operator — floored, per the assumption the "%" case in expr()
+  // records — and a Float annotation on a % result makes the
+  // IrohScript interpreter produce nothing. The value JS computes
+  // for int % int is an integer (or NaN, which neither target here
+  // can represent anyway).
+  function cppTypeOfExpr(node) {
     let t = null;
     try { t = inferType(node, ctx); } catch (e) { t = null; }
-    return irohTypeOfCpp(t);
+    if (t === "double" && node && node.type === "BinaryExpression" && node.operator === "%") {
+      let lt = null;
+      let rt = null;
+      try { lt = inferType(node.left, ctx); rt = inferType(node.right, ctx); } catch (e) { /* keep t */ }
+      if (lt === "int" && rt === "int") t = "int";
+    }
+    return t;
+  }
+  function irohTypeOf(node) {
+    return irohTypeOfCpp(cppTypeOfExpr(node));
   }
   function paramType(fnName, idx, node) {
     if (hints && hints.functions && hints.functions[fnName] && hints.functions[fnName].params) {
@@ -22890,6 +25632,11 @@ function makeIrohJSEmitter(target, report, env, hints) {
     return node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed &&
       node.callee.object.type === "Identifier" && node.callee.object.name === "console" &&
       node.callee.property.name === "log";
+  }
+  function isProcessExit(node) {
+    return node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed &&
+      node.callee.object.type === "Identifier" && node.callee.object.name === "process" &&
+      node.callee.property.name === "exit";
   }
   // Classic numeric for (the same pattern the Python/C++ emitter
   // uses): for (let i = A; i <op> B; update). Returns null when the
@@ -23021,6 +25768,9 @@ function makeIrohJSEmitter(target, report, env, hints) {
             emitLine(d.id.name + "(" + jj + ") = " + expr(d.init.elements[jj], 0));
           }
           declared[d.id.name] = true;
+          // Amendment A6: remember the length so a later for-of over
+          // this variable can lower to a FOR/NEXT index walk.
+          arrayLens[d.id.name] = n;
           continue;
         }
         if (isIroh) {
@@ -23033,10 +25783,12 @@ function makeIrohJSEmitter(target, report, env, hints) {
         }
         declared[d.id.name] = true;
         if (d.init) {
-          let t = null;
-          try { t = inferType(d.init, ctx); } catch (e) { t = null; }
+          let t = cppTypeOfExpr(d.init);
           if (t) ctx.vars[d.id.name] = t;
         }
+        // Amendment A6: this name was (re-)declared scalar, so any
+        // remembered array length for it is stale.
+        delete arrayLens[d.id.name];
       }
       return;
     }
@@ -23087,6 +25839,16 @@ function makeIrohJSEmitter(target, report, env, hints) {
         }
         return;
       }
+      if (isProcessExit(e)) {
+        // process.exit(code): the program ends. BASIC has END for
+        // this (the exit code is dropped — BASIC END takes none).
+        // IrohScript has no program-end primitive, so it is a loud
+        // stub, not a silent `process.exit` that would fail later
+        // with an undeclared-name error.
+        if (!isIroh) { emitLine("END"); return; }
+        stubStmt("process.exit (ending the program) has no equivalent in IrohScript — IrohScript has no program-end primitive", "CallExpression");
+        return;
+      }
       if (!isIroh) {
         let lifted = liftCalls(node);
         emitLifts(lifted.lifts);
@@ -23125,7 +25887,33 @@ function makeIrohJSEmitter(target, report, env, hints) {
     }
     if (node.type === "ForStatement") {
       if (isIroh) {
-        stubStmt("a for-loop has no equivalent in IrohScript v1 (LOOP has no defined exit rule)", "ForStatement");
+        // Amendment A3 (2026-11-21): a JavaScript for-loop desugars
+        // through the Amendment A2 machinery instead of stubbing:
+        // the init statement, LOOP <test> (True when the loop has
+        // no test), the body, the update statement, END LOOP. That
+        // is the JavaScript definition of the construct, so the
+        // semantics are exact — init once, test before the body,
+        // update after it. Every piece keeps its own rules: a piece
+        // this emitter cannot write still stubs loudly on its own
+        // merits.
+        counts.loops += 1;
+        if (node.init) {
+          if (node.init.type === "VariableDeclaration") {
+            noteOnce("for-loop-scope", "a for-loop's init variable stays in scope after the loop (IrohScript scope is flat, the same simplification the BASIC leg makes)");
+            stmt(node.init);
+          } else {
+            stmt({ type: "ExpressionStatement", expression: node.init });
+          }
+        }
+        emitLine("LOOP " + (node.test ? expr(node.test, 0) : "True"));
+        emitBody(node.body.type === "BlockStatement" ? node.body : { body: [node.body] });
+        indentLevel += 1;
+        // The update runs after the body every iteration — a body
+        // that changes the loop variable changes what the update
+        // adds to (the ordering test pins this).
+        if (node.update) stmt({ type: "ExpressionStatement", expression: node.update });
+        indentLevel -= 1;
+        emitLine("END LOOP");
         return;
       }
       let pat = forLoopPattern(node);
@@ -23153,8 +25941,192 @@ function makeIrohJSEmitter(target, report, env, hints) {
       emitLine("NEXT " + pat.name);
       return;
     }
-    if (node.type === "WhileStatement" || node.type === "DoWhileStatement") {
-      stubStmt("a " + (node.type === "WhileStatement" ? "while" : "do-while") + " loop has no equivalent in " + target + " v1", node.type);
+    if (node.type === "WhileStatement") {
+      // Amendment A2 (2026-11-21): a JavaScript while lowers into
+      // the conditional IrohScript LOOP (Amendment A1) — the same
+      // test-first semantics.
+      // Amendment A4 (2026-11-21): the BASIC leg lowers it too, as
+      // WHILE/WEND — the bootstrap interpreter's own test-first
+      // construct (1.1.1 M5), so the semantics match by
+      // definition. One honest gap stays a loud stub: a call in
+      // the condition. Unlike FOR bounds it cannot be hoisted to a
+      // GOSUB before the loop, because the WHILE line is re-tested
+      // every pass and a GOSUB cannot live inside it.
+      if (isIroh) {
+        counts.loops += 1;
+        emitLine("LOOP " + expr(node.test, 0));
+        emitBody(node.body.type === "BlockStatement" ? node.body : { body: [node.body] });
+        emitLine("END LOOP");
+        return;
+      }
+      if (hasPlainCall(node.test)) {
+        stubStmt("a call inside a while condition is not in the v1 scope: the WHILE line is re-tested every pass, so the call cannot be hoisted to a GOSUB before the loop — move it into the body", "WhileStatement");
+        return;
+      }
+      counts.loops += 1;
+      emitLine("WHILE " + expr(node.test, 0));
+      emitBody(node.body.type === "BlockStatement" ? node.body : { body: [node.body] });
+      emitLine("WEND");
+      return;
+    }
+    if (node.type === "DoWhileStatement") {
+      // Amendment A5 (2026-11-22): a do-while lowers through a
+      // minted Bool flag. Neither target has a post-test loop, but
+      // the body runs once before the first test either way when the
+      // pre-tested loop is guarded by a flag that starts TRUE, and
+      // the real test rewrites the flag at the end of every body
+      // pass. The test is evaluated exactly once per pass, after the
+      // body, so runs match the JavaScript one for one. The minted
+      // name comes from the program's identifier set, so it cannot
+      // collide with a user name.
+      let flag = mintDoWhileFlag();
+      let body = node.body.type === "BlockStatement" ? node.body : { body: [node.body] };
+      if (isIroh) {
+        counts.loops += 1;
+        emitLine("LET " + flag + " : Bool = TRUE");
+        emitLine("LOOP " + flag);
+        emitBody(body);
+        emitLine(flag + " = " + expr(node.test, 0));
+        emitLine("END LOOP");
+        return;
+      }
+      if (hasPlainCall(node.test)) {
+        stubStmt("a call inside a do-while condition is not in the v1 scope: the flag is re-tested every pass through the WHILE, so the call cannot be hoisted to a GOSUB — move it into the body", "DoWhileStatement");
+        return;
+      }
+      counts.loops += 1;
+      emitLine("LET " + flag + " = -1");
+      emitLine("WHILE " + flag);
+      emitBody(body);
+      emitLine("LET " + flag + " = " + expr(node.test, 0));
+      emitLine("WEND");
+      return;
+    }
+    if (node.type === "ForOfStatement") {
+      // Amendment A6 (2026-11-22): for-of lowers through existing
+      // machinery instead of stubbing. Both legs keep the v1 rule —
+      // every piece this emitter cannot write still stubs loudly on
+      // its own merits.
+      //
+      // BASIC: an array iterable rides DIM + FOR/NEXT. The literal's
+      // own declaration machinery hoists the contents once (the
+      // source evaluates the iterable exactly once), a minted index
+      // walks 0..n-1, and the loop variable is re-assigned from the
+      // array at the top of every pass. A variable works only when
+      // it was declared with an array literal (the length is a
+      // translate-time fact; the bootstrap BASIC has no LEN or MID
+      // at runtime). A string literal unrolls on the spot.
+      //
+      // IrohScript: the language has no array type at all, so both
+      // literals unroll into repeated passes — the first pass
+      // declares the loop variable (or assigns it), later passes
+      // re-assign it; a flat-scope re-binding, the same
+      // simplification the for-loop desugaring makes.
+      let declName = null;
+      let isDecl = false;
+      let declKind = "let";
+      if (node.left && node.left.type === "VariableDeclaration") {
+        isDecl = true;
+        declKind = node.left.kind || "let";
+        if (node.left.declarations.length === 1 && node.left.declarations[0].id.type === "Identifier") {
+          declName = node.left.declarations[0].id.name;
+        }
+      } else if (node.left && node.left.type === "Identifier") {
+        declName = node.left.name;
+      }
+      if (!declName) {
+        stubStmt("a for-of target that is not a simple variable is not in the v1 scope", "ForOfStatement");
+        return;
+      }
+      let items = null;
+      let fromArrayLiteral = false;
+      if (node.right && node.right.type === "ArrayExpression") {
+        fromArrayLiteral = true;
+        items = [];
+        let n = node.right.elements.length;
+        for (let ii = 0; ii < n; ++ii) {
+          if (node.right.elements[ii] === null) {
+            stubStmt("a hole in an array literal has no equivalent in " + (isIroh ? "IrohScript" : "BASIC"), "ForOfStatement");
+            return;
+          }
+          items.push(node.right.elements[ii]);
+        }
+      } else if (node.right && node.right.type === "Literal" && typeof node.right.value === "string") {
+        let s = node.right.value;
+        items = [];
+        for (let ii = 0; ii < s.length; ++ii) {
+          let code = s.charCodeAt(ii);
+          if (code < 32 || code > 126) {
+            stubStmt("for-of over a string with non-printable-ASCII characters is not in the v1 scope", "ForOfStatement");
+            return;
+          }
+          items.push({ type: "Literal", value: s[ii] });
+        }
+      }
+      let body = node.body.type === "BlockStatement" ? node.body : { body: [node.body] };
+      if (items === null) {
+        if (node.right && node.right.type === "Identifier" && declared[node.right.name] && !isIroh && arrayLens[node.right.name]) {
+          // A DIM'd array variable with a translate-time length.
+          counts.loops += 1;
+          noteOnce("forof-scope", "a for-of's binding stays in scope after the loop and holds its last value (flat scope, the same simplification the for-loop desugaring makes)");
+          let idxName = mintForOfName("idx");
+          emitLine("FOR " + idxName + " = 0 TO " + (arrayLens[node.right.name] - 1));
+          emitLine("LET " + declName + " = " + node.right.name + "(" + idxName + ")");
+          emitBody(body);
+          emitLine("NEXT " + idxName);
+          return;
+        }
+        stubStmt("for-of can only iterate an array literal (inline, or a variable declared with one) or a string literal in v1: " + (isIroh ? "IrohScript has no array type, so a runtime iterable cannot be walked" : "the bootstrap BASIC has no LEN at runtime, so a runtime-sized iterable cannot be walked"), "ForOfStatement");
+        return;
+      }
+      if (items.length === 0) {
+        // Zero iterations: the source statement does nothing, and the
+        // BODY-ONLY translations below cannot run zero passes better
+        // than by emitting nothing (an empty DIM has no BASIC form).
+        counts.loops += 1;
+        return;
+      }
+      if (!isIroh && fromArrayLiteral) {
+        // Hoist the inline literal through the declaration machinery
+        // (it lifts calls to GOSUBs, DIMs the minted array, and
+        // records the length for nesting).
+        let arrName = mintForOfName("arr");
+        stmt({
+          type: "VariableDeclaration",
+          kind: "let",
+          declarations: [{ type: "VariableDeclarator", id: { type: "Identifier", name: arrName }, init: node.right }],
+        });
+        counts.loops += 1;
+        noteOnce("forof-scope", "a for-of's binding stays in scope after the loop and holds its last value (flat scope, the same simplification the for-loop desugaring makes)");
+        let idxName = mintForOfName("idx");
+        emitLine("FOR " + idxName + " = 0 TO " + (arrayLens[arrName] - 1));
+        emitLine("LET " + declName + " = " + arrName + "(" + idxName + ")");
+        emitBody(body);
+        emitLine("NEXT " + idxName);
+        return;
+      }
+      // String literal on BASIC, or either literal on IrohScript:
+      // unroll one pass per item.
+      counts.loops += 1;
+      noteOnce("forof-scope", "a for-of's binding stays in scope after the loop and holds its last value (flat scope, the same simplification the for-loop desugaring makes)");
+      if (isIroh) {
+        noteOnce("forof-unroll", "a for-of over a literal was unrolled into one pass per item (the language has no array type), so the translated program holds no loop");
+        if (declKind === "const") {
+          noteOnce("forof-const", "a per-pass const binding is emulated with a flat declaration plus re-assignments (a const rebinding has no flat-scope encoding); assigning it inside the body was a TypeError in the source anyway");
+        }
+      }
+      for (let ii = 0; ii < items.length; ++ii) {
+        if (isIroh && ii === 0 && isDecl && !declared[declName]) {
+          stmt({
+            type: "VariableDeclaration",
+            kind: "let",
+            declarations: [{ type: "VariableDeclarator", id: { type: "Identifier", name: declName }, init: items[ii] }],
+          });
+        } else {
+          emitLine(declName + " = " + expr(items[ii], 0));
+        }
+        emitBody(body);
+      }
       return;
     }
     if (node.type === "ClassDeclaration" || node.type === "LabeledStatement") {
@@ -23189,6 +26161,10 @@ function makeIrohJSEmitter(target, report, env, hints) {
         } else {
           emitLine(name + " = " + expr(right, 0));
         }
+        // Amendment A6: a plain re-assignment retires any remembered
+        // array length for the name (the for-of lowering may only
+        // ride the original literal).
+        if (target.type === "Identifier") delete arrayLens[target.name];
         return;
       }
       let op = null;
@@ -23329,6 +26305,11 @@ function makeIrohJSEmitter(target, report, env, hints) {
     return parts.join(" : ");
   }
   function run(ast) {
+    // Amendment A5 (2026-11-22): collect the program's identifier
+    // set before any statement is emitted, so every minted do-while
+    // flag is checked against the complete name set, not just the
+    // names seen so far.
+    collectNames(ast);
     let fns = [];
     let rest = [];
     for (let ii = 0; ii < ast.body.length; ++ii) {
@@ -23438,7 +26419,11 @@ function translate(code, options) {
   }
   let out = translateFromJS(this, first.code, to, options);
   out.report.from = from;
-  out.report.notes.push("Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is traced for its types, exactly as the direct JavaScript leg is).");
+  out.report.notes.push(
+    options.evidence === "none"
+      ? "Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is NOT traced — evidence: 'none', so types come from static inference or hints only)."
+      : "Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is traced for its types, exactly as the direct JavaScript leg is)."
+  );
   out.report.assumptions = first.report.assumptions.concat(out.report.assumptions);
   out.report.notes = first.report.notes.concat(out.report.notes);
   return out;
@@ -23490,7 +26475,11 @@ function translateAsync(code, options) {
         }
         let out = translateFromJS(iroh, first.code, to, options);
         out.report.from = from;
-        out.report.notes.push("Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is traced for its types, exactly as the direct JavaScript leg is).");
+        out.report.notes.push(
+          options.evidence === "none"
+            ? "Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is NOT traced — evidence: 'none', so types come from static inference or hints only)."
+            : "Translated " + from + " -> JavaScript -> " + to + " (two-hop: the JavaScript in the middle is traced for its types, exactly as the direct JavaScript leg is)."
+        );
         out.report.assumptions = first.report.assumptions.concat(out.report.assumptions);
         out.report.notes = first.report.notes.concat(out.report.notes);
         return out;
@@ -23551,6 +26540,44 @@ function compileError(detail) {
   return new Error("Iroh.compileIrohscript: " + detail);
 }
 
+// IrohScript's BASIC math builtins -> the JavaScript they emit. The
+// names are declared (and reserved) by the checker's BUILTIN_FUNCTIONS
+// table, so a Call to one of these names in a checked program is always
+// the builtin, never a user function.
+//
+// Exp/Log/Sqrt/Pow emit checked helpers (BUILTIN_HELPERS below), not
+// bare Math.* calls: the Python interpreter evaluates the same
+// builtins with the math module and raises IrohRuntimeError on domain
+// errors (ValueError -> "math domain error", OverflowError -> "math
+// range error", interpreter.py _eval_call), so the compiled leg must
+// throw on the same inputs instead of silently returning NaN or
+// Infinity the way Math.* does. Abs is the exception: Python's abs
+// raises on no numeric input, so Math.abs needs no check.
+var BUILTIN_CALLS = {
+  Exp: "__iroh_exp",
+  Log: "__iroh_log",
+  Sqrt: "__iroh_sqrt",
+  Abs: "Math.abs",
+  Pow: "__iroh_pow",
+};
+
+// The checked builtin helpers, emitted into the header of a compiled
+// program when it uses the named builtin (same pattern as
+// __iroh_pymod). Each mirrors the interpreter's domain rules exactly:
+// Log throws for x <= 0, Sqrt for x < 0, Exp when a finite input
+// overflows to Infinity, Pow for a zero base with a negative exponent
+// or a negative base with a non-integer exponent (domain) and when
+// finite inputs overflow to an infinite result (range). The error
+// message matches the interpreter's "Builtin '<name>': <detail>"
+// wording and names the offending argument(s).
+var BUILTIN_HELPERS = {
+  Exp: "function __iroh_exp(x) { var r = Math.exp(x); if (r === Infinity && x !== Infinity) { throw new Error(\"Builtin 'Exp': math range error (argument: \" + x + \")\"); } return r; }",
+  Log: "function __iroh_log(x) { if (x <= 0) { throw new Error(\"Builtin 'Log': math domain error (argument: \" + x + \")\"); } return Math.log(x); }",
+  Sqrt: "function __iroh_sqrt(x) { if (x < 0) { throw new Error(\"Builtin 'Sqrt': math domain error (argument: \" + x + \")\"); } return Math.sqrt(x); }",
+  Pow: "function __iroh_pow(x, y) { if ((x === 0 && y < 0) || (x < 0 && isFinite(y) && y % 1 !== 0)) { throw new Error(\"Builtin 'Pow': math domain error (arguments: \" + x + \", \" + y + \")\"); } var r = Math.pow(x, y); if ((r === Infinity || r === -Infinity) && isFinite(x) && isFinite(y)) { throw new Error(\"Builtin 'Pow': math range error (arguments: \" + x + \", \" + y + \")\"); } return r; }",
+};
+var BUILTIN_HELPER_ORDER = ["Exp", "Log", "Sqrt", "Pow"];
+
 // Default value for an IrohScript type (for LET with no initializer
 // and for STRUCT field defaults). Same table as the translator's:
 // Int/Float -> 0, String -> "", Bool -> false, Vector -> [], a struct
@@ -23567,6 +26594,7 @@ function makeCodegenEmitter() {
   let lines = [];
   let indentLevel = 0;
   let needsPymod = false;
+  let usedBuiltins = {};
   function indentStr() { return "  ".repeat(indentLevel); }
   function emitLine(text) { lines.push(indentStr() + text); }
   let BIN_PREC = { OR: 1, AND: 2, EQ: 3, NEQ: 3, LT: 3, LE: 3, GT: 3, GE: 3, ADD: 4, SUB: 4, MUL: 5, DIV: 5, MOD: 5 };
@@ -23599,7 +26627,14 @@ function makeCodegenEmitter() {
     } else if (node.node === "UnaryOp") {
       out = (node.op === "NOT" ? "!" : "-") + expr(node.operand, 6);
     } else if (node.node === "Call") {
-      out = expr(node.callee, 7) + "(" + node.args.map(function(a) { return expr(a, 0); }).join(", ") + ")";
+      let calleeText = expr(node.callee, 7);
+      if (node.callee.node === "Name" && Object.prototype.hasOwnProperty.call(BUILTIN_CALLS, node.callee.name)) {
+        calleeText = BUILTIN_CALLS[node.callee.name];
+        if (Object.prototype.hasOwnProperty.call(BUILTIN_HELPERS, node.callee.name)) {
+          usedBuiltins[node.callee.name] = true;
+        }
+      }
+      out = calleeText + "(" + node.args.map(function(a) { return expr(a, 0); }).join(", ") + ")";
     } else if (node.node === "MemberAccess") {
       out = expr(node.object, 7) + "." + node.member;
     } else {
@@ -23677,7 +26712,16 @@ function makeCodegenEmitter() {
       return;
     }
     if (node.node === "Loop") {
-      throw compileError("LOOP has no defined exit condition in IrohScript 3.0 (spec section 6 shows the form but not the termination rule) — the compiler cannot emit a loop it cannot end");
+      // Amendment A2 (2026-11-21): the conditional LOOP <Bool-expr>
+      // (Amendment A1) lowers to a while loop. The legacy bare LOOP
+      // still throws: the compiler never emits a loop it cannot end.
+      if (node.cond === null || node.cond === void 0) {
+        throw compileError("LOOP has no defined exit condition in IrohScript 3.0 (spec section 6 shows the form but not the termination rule) — the compiler cannot emit a loop it cannot end; write the conditional form LOOP <Bool-expr> (Amendment A1) instead");
+      }
+      emitLine("while (" + expr(node.cond, 0) + ") {");
+      emitBlock(node.body);
+      emitLine("}");
+      return;
     }
     if (node.node === "Action") {
       throw compileError("ACTION is a program behaviour (record + print), not core library code — the compiler does not emit it");
@@ -23707,6 +26751,14 @@ function makeCodegenEmitter() {
     let header = [];
     if (needsPymod) {
       header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
+      header.push("");
+    }
+    let emittedBuiltins = [];
+    for (let bi = 0; bi < BUILTIN_HELPER_ORDER.length; ++bi) {
+      if (usedBuiltins[BUILTIN_HELPER_ORDER[bi]]) emittedBuiltins.push(BUILTIN_HELPERS[BUILTIN_HELPER_ORDER[bi]]);
+    }
+    if (emittedBuiltins.length > 0) {
+      header = header.concat(emittedBuiltins);
       header.push("");
     }
     return header.concat(lines).join("\n") + "\n";
