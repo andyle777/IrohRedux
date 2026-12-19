@@ -652,9 +652,31 @@ the generated text form of this file). Flags take a value with
   tracer (default: inferred from the file extension).
 - `--file <path>` — the program file (same as the positional
   argument).
+- `capabilities [--json]` — one row per language leg and per
+  syntax feature (available, or unavailable and why).
+  `--json` prints the same as JSON.
+- `doctor` — the recorded suite summary (from the last
+  `npm test` run), the live toolchain versions, the dist
+  hash, and the capabilities. Does not run the suite itself —
+  run `npm test` first.
 - `--version` — one line: version, dist hash, embedded runtime
   (`iroh 1.1.0 (engine dist iroh-node.js 38c4493ef663, runtime
   node v18.5.0)` inside a packaged binary).
+- `serve [--port 8471] [--host 0.0.0.0] [--token T]` — start
+  the local server (see `SERVER.md`): the phone side. Serves
+  `/trace`, `/analyze`, `/scan`, `/translate`, `/capabilities`
+  and `/health` as JSON over the local network (default port
+  8471, all interfaces); runs the legs this box can run, and
+  delegates the rest to connected nodes. `--token` requires
+  the header `x-iroh-token` on every executing route; without
+  it there is no auth and the local network is the whole
+  security model.
+- `node --server <host:port> [--token T]` — connect this
+  machine to a server as a worker (see `SERVER.md`): the
+  laptop side. Registers the legs this box can run, long-polls
+  for jobs, runs each leg with the local CLI, and posts the
+  result back. Reconnects with backoff when the server drops;
+  stops cleanly on SIGINT/SIGTERM.
 - `-h` / `--help` — usage.
 
 (Added to this line by the December 2026 backport:
