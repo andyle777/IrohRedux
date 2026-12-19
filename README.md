@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-634%20passing-brightgreen.svg?style=flat-square" alt="634 tests passing" />
+  <img src="https://img.shields.io/badge/tests-999%20passing-brightgreen.svg?style=flat-square" alt="999 tests passing" />
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 634 tests: 377 Node + 25 Python + 9 C++ + 223 IrohScript/BASIC
+npm test            # 999 tests: 705 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -118,7 +118,8 @@ node cli/iroh.js program.cpp --scan
 Needs g++. Function-level only: `-finstrument-functions` gives no
 loop or branch events, so a C++ trace fires 2 categories (CALL and
 FUNCTION) and reads "2 of 30" — complete for its tracer, not 28
-short. (Per-language reachable sets are 1.1.1 work.)
+short. (Per-language reachable sets were added to this line by
+the December 2026 backport — see "Reachable categories" below.)
 
 **IrohScript** — the project's own language (spec in `irohscript/`):
 
@@ -150,9 +151,9 @@ node cli/iroh.js program.js --direct
 iroh --version      # version, dist hash, embedded runtime
 ```
 
-(1.1.0 has no `iroh doctor` or `iroh capabilities` — those are
-1.1.1 commands, not backported. `--version` is the self-report
-this generation gets.)
+(`iroh doctor` and `iroh capabilities` were added to this line
+by the December 2026 backport. `--version` is the one-line
+self-report.)
 
 ## What works / what doesn't
 
@@ -162,8 +163,10 @@ Honest limits, in one place.
   phone, so Python, C++, IrohScript and BASIC cannot run there.
   The app says so on its status line. There is no remote-execution
   service for the non-JS legs in this generation — that is a
-  follow-up, not a feature here. (The 1.1.1 phone-as-server feature
-  is not in 1.1.0.)
+  follow-up, not a feature here. (The phone-as-server feature
+  was added to this line by the December 2026 backport — see
+  SERVER.md — but it delegates legs to a node on the same
+  network; it is not a hosted remote-execution service.)
 - **Windows, Linux, macOS EXEs:** the bundled runtime is Node
   18.5.0, matching the npm package floor (Node >= 18).
 - **Python, C++, IrohScript, BASIC legs:** need python3 (and g++
@@ -172,16 +175,126 @@ Honest limits, in one place.
   another machine forces an uninstall first). The bundled Node
   is v26.13.1 and the binary is 16 KB page safe (measured: PT_LOAD
   alignment 0x4000).
-- **IrohScript:** LOOP has no defined exit rule in the spec, so
-  executing one is an error, not a trace. `HOT_LOOP` and
-  `ZERO_ITERATION_LOOP` can never fire for IrohScript until that
-  rule is decided.
+- **IrohScript:** the conditional `LOOP <Bool-expr> ... END` runs
+  and traces since Amendment A1 (2026-11-21): test-first like IF,
+  one LOOP_TEST per test plus one LOOP_ENTER per loop instance, so
+  `HOT_LOOP` and `ZERO_ITERATION_LOOP` do fire for IrohScript. The
+  legacy bare `LOOP ... END` has no exit rule in the spec and still
+  errors when executed. The lowering patch (Amendment A2, same day)
+  took the rest: the conditional LOOP goes to JavaScript as `while`
+  in `translate()` and `compileIrohscript()`, and a JavaScript
+  `while` comes back as `LOOP <Bool> ... END LOOP`. The for-desugar
+  patch (Amendment A3, later still) took the for-loop too: a
+  JavaScript `for` desugars into the init statement, `LOOP <test>`
+  (True when there is no test), the body, the update statement and
+  `END LOOP` — the JavaScript definition of the construct, so the
+  init-once/test-before-body/update-after-body ordering is exact;
+  and since the flag patch (Amendment A5, 2026-11-22) a JavaScript
+  do-while lowers too, through a minted Bool flag (`LET
+  __do_while_flag_N : Bool = TRUE`, `LOOP <flag>`, the body,
+  `<flag> = <test>`, `END LOOP` — the body runs once before the
+  first test either way, and the test runs once per pass, so
+  runs match the JavaScript exactly; the minted name is checked
+  against the program's identifier set so it cannot collide). The
+  for-of patch (Amendment A6, same day) unrolls the literals: a
+  JavaScript `for-of` over an array or string literal lowers to
+  one pass per item (the first pass declares the loop variable,
+  later passes re-assign it — the flat-scope re-binding the
+  for-desugar makes), because the language has no array type at
+  all; a runtime iterable stays a loud stub, and `for-in` stays a
+  loud stub on every leg by design (objects are outside every v1
+  target surface).
 - **BASIC:** GOTO has no event category, so GOTO loops are invisible
   in the trace (FOR/NEXT is the observable loop). DIM and array
-  reads have no events either.
+  reads have no events either. The WHILE/WEND patch (Amendment A4,
+  same day as A3) opens the classic column: a JavaScript `while`
+  lowers to `WHILE ... WEND` and back, round-trip tested through
+  the interpreter, and a BASIC WHILE program rides every translate
+  leg — JavaScript `while`, Python `while`, the IrohScript `LOOP`
+  and C++ `while` (the nested WHILE/WEND round trip and the
+  compiled-and-run C++ leg both have execution tests). The one
+  loud stub: a call inside a while condition — the WHILE line is
+  re-tested every pass and cannot carry the GOSUB a hoisted call
+  needs. The for-of patch (Amendment A6, 2026-11-22) opens the
+  array walk too: a JavaScript `for-of` over an inline array
+  literal mints a hidden `DIM` and walks it `FOR/NEXT`, a variable
+  declared with an array literal rides its own `DIM` (a
+  translate-time fact — the bootstrap has no LEN at runtime, so
+  a reassigned or unknown iterable is a loud stub), calls inside
+  the literal ride the GOSUB lifts, and a string literal unrolls
+  one pass per character. The same amendment fixed a silent
+  divergence on the C++ column: a string literal in a range-for
+  decays to a char array whose walk included the NUL terminator;
+  it is now wrapped in `std::string`, with an execution test
+  that would catch the stray byte. The GOTO lowering (Amendment
+  A7, same day) closes the stub the BASIC leg always named as
+  its follow-up: a program containing a GOTO lowers its mainline
+  to a program-counter dispatch machine (`__pcw: while (true)
+  switch (__pc)`, one case per basic block, a case at every valid
+  target's line slot — exactly how basic.py's interpreter walks
+  its slots). Backward jumps, the IF GOTO shortcut, GOTO out of
+  a loop, and re-entered loop headers all round-trip against
+  the interpreter; a GOTO into a loop body, into a GOSUB
+  subroutine, or inside a subroutine stays a loud stub. The
+  single-namespace patch (Amendment A8, same day) makes a GOSUB
+  body's variables program-wide, exactly as the interpreter keeps
+  them: a name first declared inside a subroutine hoists to a
+  program-level `var` initialized 0 (or `""` for string names, how
+  an untouched BASIC read evaluates), so a subroutine write is
+  visible to the mainline and the dispatch machine alike, and a
+  counter persists across calls. GOSUB-free programs keep the
+  legacy straight-line output, byte for byte. The unwritten-read
+  patch (Amendment A9, same day) gives reads of never-written
+  variables their BASIC default: a not-yet-declared name read in
+  an expression hoists to a program-level `var` initialized 0
+  (or `""` for strings), and a self-referential first
+  `LET A = A + 1` or `FOR I = I TO 2` does the same, so the
+  lowering matches the interpreter instead of crashing (or
+  running zero passes); each hoisted read carries a named report
+  note, and programs with no unwritten reads keep the previous
+  output byte for byte. On the
+  Python leg the value-parity patches (Amendment A10, same day)
+  heal the two silent wrong-output classes the adversarial
+  battery found: a `&&` / `||` now prints its operand value
+  ("0" or "1", not "false" / "true"; homogeneous real booleans
+  still print true/false byte for byte), and a division keeps
+  its VALUE JS-shaped through the value-level `__iroh_jsdiv`
+  helper (the `__iroh_jsmod` doctrine): `6 / 2` prints "3" not
+  "3.0", the stray float-ness no longer leaks into `f * 2`, and
+  `1e22 / 10` prints "1e+21" exactly like JS. Programs without
+  these shapes keep their previous output byte for byte, and
+  the C++ leg is untouched. And the nested-FOR flat-scope
+  patch (Amendment A11, same day): the inner FOR's loop variable
+  hoists to a program-level var instead of a block-scoped `let`
+  inside the enclosing loop body, so a read after the loops
+  (PRINT I; J) prints the flat value ("43") exactly like the
+  interpreter instead of crashing with ReferenceError, and a
+  self-referential inner bound (FOR J = J TO 2) keeps its flat
+  value across outer passes. The GOSUB and GOTO-machine paths
+  already kept flat scope; programs without a nested FOR keep
+  their emitted code and report byte for byte. And the nested
+  block flat-scope patch (Amendment A12, same day): a LET, DIM
+  or INPUT first declared inside a loop or IF body gets the same
+  treatment - the name hoists to a program-level var and the
+  site becomes a bare assignment, so `FOR A` / `LET X = A` /
+  `NEXT A` / `PRINT X` prints the interpreter's flat value ("2")
+  instead of crashing with ReferenceError, and the same holds for
+  a DIM ("20"), an INPUT ("7,9,9"), a WHILE body ("5"), an IF
+  THEN branch ("5") and a string LET ("n2"). And the
+  print-parity pass (Amendment A13, same day): a printed or
+  stored boolean emits as a ternary to 1/0 and prints "1"/"0"
+  like the interpreter's format_value instead of JavaScript
+  "true"/"false"; the ',' separator between PRINT values appends
+  one space instead of a tab; a trailing ';' or ',' holds the
+  line open like basic.py's pending buffer, completing at the
+  next line-ending PRINT or a prompted INPUT and flushing at the
+  end of the run, in the mainline and inside the GOTO dispatch
+  machine alike; and a folded +/- item in a glued PRINT is
+  parenthesized so `PRINT "a"; 1 + 2` prints "a3" (the old join
+  printed "a12") and `PRINT "a"; 1 = 1` prints "a1".
 - **Translate:** `translate()` runs the program for type evidence
-  (there is no opt-out in 1.1.0 — the `evidence: "none"` option is
-  1.1.1 work). The report carries a `verify` block saying whether
+  (the `evidence: "none"` static-only opt-out was added to this
+  line by the December 2026 backport). The report carries a `verify` block saying whether
   the emitted program was executed and what happened — `ran: null`
   means not attempted, never success.
 - **Scores:** every coverage number carries its own denominator,
@@ -189,8 +302,8 @@ Honest limits, in one place.
   model — for every language. A C++ trace firing CALL and FUNCTION
   reads "2 of 30" with 28 missing categories: complete for its
   tracer, but the number reads short. The per-language reachable
-  sets that fix this are 1.1.1 work, not in this generation. See
-  the FOR AI section below.
+  sets that fix this were added to this line by the December 2026
+  backport. See the FOR AI section below.
 
 ## Releases
 
@@ -292,8 +405,9 @@ fact here disagrees with a prose paragraph above, this section wins
 - `iroh --version` prints `iroh 1.1.0 (engine dist iroh-node.js
   0b13cb174f03, runtime node v18.5.0)` inside a packaged binary
   (runtime is the embedded Node; on npm it is the local node).
-- 1.1.0 has no `iroh doctor` (that is 1.1.1 work). `--version`
-  is the self-report this generation gets.
+- `iroh doctor` (added to this line by the December 2026
+  backport) prints the recorded suite summary. `--version`
+  is the one-line self-report.
 
 ## Legs and artifacts
 
@@ -347,10 +461,10 @@ Every flag in `iroh --help`. All of them are documented in
 - `--version` — one line: version, dist hash, embedded runtime.
 - `-h` / `--help` — usage.
 
-(Not in 1.1.0: `--max-events`, the `--verify` CLI flag,
-`iroh capabilities`, `iroh doctor`, `iroh serve`, `iroh node` —
-those are 1.1.1 work. The translate *report's* `verify` field
-below IS in this patch; it is not a CLI flag.)
+(Added to this line by the December 2026 backport:
+`--max-events`, the `--verify` CLI flag, `iroh capabilities`,
+`iroh doctor`, `iroh serve`, `iroh node`. The translate
+*report's* `verify` field below is not a CLI flag.)
 
 ## JSON shapes
 
@@ -371,8 +485,9 @@ change. Event streams are JSON lines, one object per line, with the
   `{code, severity, message, evidence, neuron}`. `summary` carries
   `{events, findings, warnings, language, infos,
   neuron {label, score}, maxCallDepth, distinctRegions,
-  findingsTruncated}`. There is no `unclosedFrames` field in
-  1.1.0 (that is 1.1.1 work).
+  findingsTruncated}`. The summary also carries an
+  `unclosedFrames` count (generator tolerance, added to this
+  line by the December 2026 backport).
 - `--translate` result (one line):
   `{type:"translation", from, to, code, report}`. `report` carries
   `{ok, from, to, staticOnly, clean, assumptions, unsupported,
@@ -391,19 +506,21 @@ change. Event streams are JSON lines, one object per line, with the
 - `--synthesize` lines: `synth-run` per input tried, then
   `synth-summary` (coverage, every uncovered branch with its reason).
 
-## Coverage denominators (1.1.0 — no reachable sets)
+## Reachable categories (coverage denominators)
 
-Coverage is fired / total, and in 1.1.0 `total` is always 30 —
-the full category model — for every language. There are no
-per-language reachable sets in this generation (those are 1.1.1
-work). `scores.coverage` carries `{fired, total, value,
-firedCategories, missingCategories}` and `value` = fired/total.
-`missingCategories` lists the categories of the 30-model that did
-not fire — for a C++ trace that is 28 entries, because the C++
-tracer is function-level by design (CALL and FUNCTION only).
-Read it as "2 of 30 in a model the tracer cannot fill", not as
-"28 categories missing". A C++ trace at 2 of 30 is complete for
-its tracer.
+Coverage is fired / reachable per tracer. Use `reachable` when
+present. Missing `reachable` is not 30 and not zero. If you cannot
+find it, report the score as unnormalised. An unknown language
+falls back to all 30 (the JavaScript default) — that fallback is
+why a missing field must never be read as `total`.
+
+| Language | Reachable | Categories |
+|---|---|---|
+| javascript | 30 | all categories (the full engine) |
+| python | 6 | ASSIGN, CATCH, CALL, FUNCTION, IF, LOOP |
+| cpp | 2 | CALL, FUNCTION |
+| irohscript | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP (LOOP since Amendment A1) |
+| basic | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP |
 
 ## Findings cap
 
@@ -414,12 +531,13 @@ its tracer.
 
 ## Memory model
 
-- 1.1.0 has no `Stage.release`: a finished trace's Stage stays
-  registered in `Iroh.stages` with its listeners, so retention
-  grows with the trace in a long-lived process. (The 1.1.1 patch
-  measured the same code path at ~137 bytes/event, a 500,013-event
-  trace leaving ~68 MB before its release fix.)
-- There is no `summary.unclosedFrames` field in 1.1.0.
+- A finished trace releases its Stage (`Stage.release` /
+  `releaseTraceRun`, added to this line by the December 2026
+  backport): listeners detached, stage unregistered. Before the
+  backport every Stage stayed registered forever (~137
+  bytes/event retained, a 500,013-event trace leaving ~68 MB).
+- The analysis summary carries an `unclosedFrames` field
+  (generator tolerance, same backport).
 - Full model: `docs/memory.md` in this repo, `txt/memory.md` in
   the AI bundle.
 
@@ -430,11 +548,12 @@ its tracer.
 2. `--scan` returns `{vectors, findings, scores, summary}`.
    Findings are capped at 200; when `summary.findingsTruncated`
    > 0 your list is a prefix, say so when you report.
-3. Every coverage number carries its own denominator. In
-   1.1.0 the denominator is always 30 (the full category model),
-   for every language — there are no per-language reachable sets
-   in this generation. A C++ trace at 2 of 30 is complete for its
-   tracer, not 28 short.
+3. Every coverage number carries its own denominator. The
+   full category model is 30; per-language reachable sets
+   (December 2026 backport) give each tracer its own denominator
+   (cpp 2, python 6, irohscript 5, basic 5). A C++ trace at 2 of
+   30 against the full model — 2 of 2 against its reachable set —
+   is complete for its tracer, not 28 short.
 4. Event streams are JSON lines, one object per event, `language`
    field always set.
 5. Translate results may carry `verify`. `ran: null` means not

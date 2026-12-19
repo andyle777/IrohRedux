@@ -130,10 +130,77 @@ class TestInterpreterFeatures(unittest.TestCase):
             run("LOOP\n PRINT 1\nEND")
         self.assertIn("LOOP", str(ctx.exception))
 
+    def test_conditional_loop_executes_and_terminates(self):
+        # Amendment A1: LOOP <Bool> is test-first, like IF.
+        out = run("LET i : Int = 0\nLOOP i < 3\n"
+                  " PRINT i\n i = i + 1\nEND LOOP\n")
+        self.assertEqual(out["output"], ["0", "1", "2"])
+        self.assertEqual(out["variables"]["i"], 3)
+
+    def test_conditional_loop_zero_iterations(self):
+        out = run('LET f : Bool = FALSE\nLOOP f\n'
+                  ' PRINT "never"\nEND LOOP\n')
+        self.assertEqual(out["output"], [])
+
+    def test_conditional_loop_requires_bool_condition(self):
+        with self.assertRaises(CompileError):
+            run("LOOP 3\n PRINT 1\nEND\n")
+
+    def test_conditional_loop_runtime_guards_non_bool(self):
+        # Direct execution of a hand-built IRX document bypasses the
+        # checker; the interpreter still refuses to guess.
+        from src.interpreter import Interpreter
+        from src.irohcore import IrohCore
+        irx = {"version": "3.0", "program": [
+            {"version": "3.0", "opcode": "LOOP", "cond":
+             {"op": "LIT", "value": 3, "type": "Int"},
+             "body": []}]}
+        with self.assertRaises(IrohRuntimeError):
+            Interpreter(IrohCore()).execute(irx)
+
     def test_undefined_at_runtime_cannot_happen_via_compile(self):
         # The checker catches it first; the interpreter never sees it.
         with self.assertRaises(CompileError):
             run("PRINT nope")
+
+
+class TestInterpreterBuiltins(unittest.TestCase):
+    def test_exp_runs(self):
+        out = run("LET y = Exp(0.0)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 1.0)
+
+    def test_sigmoid_program_runs(self):
+        out = run("FUNCTION Sigmoid(z)\n RETURN 1.0 / (1.0 + Exp(0.0 - z))\n"
+                  "END FUNCTION\nLET s = Sigmoid(0.0)\nPRINT s")
+        self.assertEqual(out["variables"]["s"], 0.5)
+
+    def test_pow_and_sqrt_run(self):
+        out = run("LET h = Sqrt(Pow(3.0, 2.0) + Pow(4.0, 2.0))\nPRINT h")
+        self.assertEqual(out["variables"]["h"], 5.0)
+
+    def test_log_runs(self):
+        out = run("LET y = Log(1.0)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 0.0)
+
+    def test_abs_runs(self):
+        out = run("LET y = Abs(0.0 - 3.5)\nPRINT y")
+        self.assertEqual(out["variables"]["y"], 3.5)
+
+    def test_builtin_domain_errors_are_runtime_errors(self):
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Sqrt(0.0 - 1.0)")
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Log(0.0)")
+        with self.assertRaises(IrohRuntimeError):
+            run("LET y = Exp(1000.0)")
+
+    def test_builtin_wrong_arity_is_a_compile_error(self):
+        with self.assertRaises(CompileError):
+            run("LET y = Exp(1.0, 2.0)")
+
+    def test_builtin_name_cannot_be_redeclared(self):
+        with self.assertRaises(CompileError):
+            run("FUNCTION Exp(x)\n RETURN x\nEND FUNCTION")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import {
   CLEAN_DEBUG_INJECTION
 } from "../cfg";
 
-import { uid, resetPatchCounters } from "../utils";
+import { resetPatchCounters } from "../utils";
 import {
   parse,
   generate,
@@ -26,6 +26,20 @@ import RuntimeListener from "./listener";
 
 import * as _debug from "./debug";
 
+// Stage-key sequence: never reset. The key is both the generated
+// script's stage variable (`const $$STx<n> = Iroh.stages["$$STx<n>"]`,
+// see src/patches/stage1.js) and the key under which the Stage
+// registers in Iroh.stages (src/index.js), so two live Stages must
+// never share one. uid() cannot serve: resetPatchCounters() restores
+// it per patch run, for byte-stable event hashes, so every Stage got
+// `$$STx1` — and the second of two concurrent traceModule() calls
+// overwrote the first in Iroh.stages, so both modules dispatched to
+// the second stage (first trace: 0 events, second: both traces'
+// events). This counter is separate and monotonic, mirroring
+// tracedModuleSeq in src/setup.js. It lives here, not in utils.js,
+// so it is not extended onto the Iroh prototype.
+let stageKeySeq = 1;
+
 export default class Stage {
   constructor(input, opt = {}) {
     // validate
@@ -34,7 +48,7 @@ export default class Stage {
     }
     this.input = input;
     // unique session key
-    this.key = `$$STx${uid()}`;
+    this.key = `$$STx${stageKeySeq++}`;
     this.links = {};
     this.nodes = null;
     this.symbols = null;
@@ -91,6 +105,20 @@ Stage.prototype.addListener = function(category) {
   let listener = new RuntimeListener(category);
   this.listeners[category].push(listener);
   return listener;
+};
+
+// Detach every listener this Stage holds, so the listener callbacks —
+// which close over the recorded events — become unreachable. A Stage
+// is only needed while its program runs; after the run the caller
+// holds the events it wants. Called by releaseTraceRun in
+// src/setup.js (1.1.1: before that, every Stage stayed registered in
+// Iroh.stages forever and the closures kept the whole trace alive,
+// ~137 bytes/event, unbounded in a long-lived process). Idempotent.
+Stage.prototype.release = function() {
+  for (let key in this.listeners) {
+    if (!this.listeners.hasOwnProperty(key)) continue;
+    this.listeners[key].length = 0;
+  }
 };
 
 Stage.prototype.generateListeners = function() {

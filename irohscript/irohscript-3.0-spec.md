@@ -1363,3 +1363,67 @@ That is the self-hosting loop.
 That is where I would put the period.
 
 Not because IrohScript is finished forever—but because 3.0 becomes the point where we stop inventing the machine and start learning how to build it.
+
+
+---
+
+## Amendment A1 (2026-11-21): the LOOP exit rule, decided
+
+Section 6 shows the bare `loop ... end` form but never says when it
+ends. This amendment decides that, additively, without reopening 3.0.
+
+**The conditional form.** `LOOP <Bool-expr>` followed by a body and
+`END` (a bare `END` or `END LOOP` both close it):
+
+    LET i : Int = 0
+    LOOP i < 3
+        PRINT i
+        i = i + 1
+    END LOOP
+
+Semantics, exactly like IF's condition:
+
+- The expression must type as Bool. The checker rejects anything
+  else at compile time ("LOOP condition must be Bool, got ...").
+- Test-first: the body runs only while the condition is true. A
+  false first test runs nothing.
+- The condition is re-evaluated before every iteration.
+
+**Tracing contract.** Per test, the tracer emits a LOOP_TEST event
+(value, kind "Loop", the loop's CRC32 hash, the file basename), and
+one LOOP_ENTER for the loop instance on the first true test. This
+is the same event shape as the python leg's while loop, so
+HOT_LOOP (default threshold 100) and ZERO_ITERATION_LOOP findings
+fire for IrohScript traces from this amendment onward.
+
+**The legacy bare form is unchanged** and still raises at run time:
+the spec shows the form, not a termination rule, and executing it
+remains an open design question for the Chaos Architect. The error
+message now also points to this amendment.
+
+**Reachable categories.** IrohScript coverage denominators go from
+four (ASSIGN, CALL, FUNCTION, IF) to five (adding LOOP).
+
+**Out of scope.** The JavaScript translator (`compileIrohscript`)
+still refuses to lower loops, either form, and says so by name.
+That lowering is future work, on purpose. This amendment does not
+reopen 3.0; it decides one open rule.
+
+**Addendum, later the same day (2026-11-21):** the lowering landed
+as the follow-up patch. The conditional LOOP <Bool-expr> now lowers
+to a JavaScript `while` (translate and compileIrohscript), and a
+JavaScript `while` lowers back into `LOOP <Bool-expr> ... END
+LOOP`. The legacy bare form never lowers; do-while never lowers
+(IrohScript has no post-test loop). No rule of 3.0 changed here,
+and no rule of this amendment did either.
+
+**Addendum (2026-11-22):** the do-while sentence above is now
+historic. A JavaScript do-while lowers since Amendment A5 — not by
+giving IrohScript a post-test loop (it still has none) but through
+a minted Bool flag: `LET __do_while_flag_N : Bool = TRUE`, `LOOP
+<flag>`, the body, `<flag> = <test>`, `END LOOP`. The body runs
+once before the first test either way, and the test runs exactly
+once per pass, so runs match the JavaScript one for one; the minted
+name is checked against the program's identifier set so it cannot
+collide with a user name. Still no rule of 3.0 changed, and the LOOP
+of Amendment A1 keeps its test-first meaning.

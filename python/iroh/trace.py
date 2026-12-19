@@ -30,7 +30,9 @@ What v1 does NOT see (stated plainly, not hidden): per-assignment
 events fire for simple Name targets only (``x = ...``, ``x += ...``,
 ``x: int = ...``) — tuple targets, attributes and subscripts are not
 instrumented (the JS engine's private-field and destructuring blind
-spots have a Python cousin). The ASSIGN event carries the
+spots have a Python cousin). A Name target chained with one of
+those (``a = o.x = 5``) still gets its event; only the non-Name
+targets are skipped. The ASSIGN event carries the
 post-assignment value; JS compound assignments carry the RHS instead,
 so the two differ for ``+=`` and friends. Comprehensions,
 ``async for`` and lambdas' bodies are not loop/branch instrumented.
@@ -149,9 +151,18 @@ def _emit(event, category, trigger, hash_, indent=None, **fields):
 # ---------------------------------------------------------------------------
 # AST hooks (called from the instrumented program; defined here so their
 # frames carry this file's name and settrace ignores them)
+#
+# The hook names carry ONE leading underscore on purpose. The
+# instrumenter inserts calls to them as bare names into the target
+# program's AST; a ``__``-prefixed name textually inside a class
+# definition is name-mangled by CPython to ``_ClassName__iroh_*``,
+# which is not in the injected globals — so any assignment, if-test,
+# loop or except handler inside a class body or method (a
+# ctypes.Structure subclass is the canonical case) died with
+# NameError before this rename. Do not "tidy" them back to ``__``.
 # ---------------------------------------------------------------------------
 
-def __iroh_loop_test(hash_, value):
+def _iroh_loop_test(hash_, value):
     _emit("LOOP_TEST", "LOOP", "test", hash_, value=bool(value), kind="While")
     if value and hash_ not in _entered_loops:
         _entered_loops.add(hash_)
@@ -159,7 +170,7 @@ def __iroh_loop_test(hash_, value):
     return value
 
 
-def __iroh_for_iter(hash_, iterable):
+def _iroh_for_iter(hash_, iterable):
     iterator = iter(iterable)
     while True:
         try:
@@ -174,17 +185,17 @@ def __iroh_for_iter(hash_, iterable):
         yield item
 
 
-def __iroh_if_test(hash_, value):
+def _iroh_if_test(hash_, value):
     _emit("IF_TEST", "IF", "test", hash_, value=bool(value), kind="If")
     return value
 
 
-def __iroh_catch(hash_):
+def _iroh_catch(hash_):
     _emit("CATCH_ENTER", "CATCH", "enter", hash_, kind="ExceptHandler")
     return None
 
 
-def __iroh_assign(hash_, name, value, op):
+def _iroh_assign(hash_, name, value, op):
     # value is the post-assignment value (read after the assignment
     # ran, so a failed assignment emits nothing). It matches the JS
     # plain-ASSIGN shape: object is the variable-name string, result
@@ -208,7 +219,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_While(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="__iroh_loop_test", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_loop_test", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("loop", node)), node.test],
             keywords=[],
         )
@@ -217,7 +228,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_For(self, node):
         self.generic_visit(node)
         node.iter = ast.Call(
-            func=ast.Name(id="__iroh_for_iter", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_for_iter", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("loop", node)), node.iter],
             keywords=[],
         )
@@ -226,7 +237,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_If(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="__iroh_if_test", ctx=ast.Load()),
+            func=ast.Name(id="_iroh_if_test", ctx=ast.Load()),
             args=[ast.Constant(value=self._hash("if", node)), node.test],
             keywords=[],
         )
@@ -236,7 +247,7 @@ class _Instrument(ast.NodeTransformer):
         self.generic_visit(node)
         hook = ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="__iroh_catch", ctx=ast.Load()),
+                func=ast.Name(id="_iroh_catch", ctx=ast.Load()),
                 args=[ast.Constant(value=self._hash("catch", node))],
                 keywords=[],
             )
@@ -246,13 +257,15 @@ class _Instrument(ast.NodeTransformer):
 
     def _assign_hook(self, node, name, op):
         # One hook statement after the assignment, reading the
-        # variable's new value. The hash carries the target name so
-        # two assignments on one line do not collide.
+        # variable's new value. The hash carries the target name and
+        # the statement's column so two assignments on one line —
+        # including two to the SAME name (`x = 1; x = 2`) — do not
+        # collide.
         return ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="__iroh_assign", ctx=ast.Load()),
+                func=ast.Name(id="_iroh_assign", ctx=ast.Load()),
                 args=[
-                    ast.Constant(value=_hash("assign:" + name, self.filename, node.lineno)),
+                    ast.Constant(value=_hash("assign:" + name + ":" + str(node.col_offset), self.filename, node.lineno)),
                     ast.Constant(value=name),
                     ast.Name(id=name, ctx=ast.Load()),
                     ast.Constant(value=op),
@@ -263,17 +276,19 @@ class _Instrument(ast.NodeTransformer):
 
     def visit_Assign(self, node):
         self.generic_visit(node)
-        # Only simple Name targets: a tuple target, an attribute or a
-        # subscript needs a different read for each target, and the
-        # hook would have to re-evaluate the object — left
-        # uninstrumented (a documented blind spot, like JS
-        # destructuring).
+        # Only Name targets get a hook: a tuple target, an attribute
+        # or a subscript needs a different read for each target, and
+        # the hook would have to re-evaluate the object — those
+        # targets are left uninstrumented (a documented blind spot,
+        # like JS destructuring). A Name target in a MIXED chain
+        # (`a = o.x = 5`) is still hooked: its hook reads the name
+        # itself after the assignment, never the sibling target.
         names = []
         for target in node.targets:
             if target.__class__ is ast.Name:
                 names.append(target.id)
-            else:
-                return node
+        if not names:
+            return node
         return [node] + [self._assign_hook(node, n, "=") for n in names]
 
     def visit_AugAssign(self, node):
@@ -283,6 +298,7 @@ class _Instrument(ast.NodeTransformer):
         op = node.op.__class__.__name__
         opmap = {"Add": "+=", "Sub": "-=", "Mult": "*=", "Div": "/=",
                  "FloorDiv": "//=", "Mod": "%=", "Pow": "**=",
+                 "MatMult": "@=",
                  "LShift": "<<=", "RShift": ">>=", "BitOr": "|=",
                  "BitXor": "^=", "BitAnd": "&="}
         return [node, self._assign_hook(node, node.target.id, opmap.get(op, "+="))]
@@ -419,13 +435,22 @@ def _trace(frame, event, arg):
 # Running
 # ---------------------------------------------------------------------------
 
-def trace_code(code, filename="<iroh>", events=None):
+def trace_code(code, filename="<iroh>", events=None, argv=None):
     """Trace Python ``code``; returns (events, error).
 
     ``events`` is a list of event dicts in the CLI's JSONL shape.
     ``error`` is None on success, else {"name": ..., "message": ...}.
     The program runs in-process; its stdout is redirected to stderr
     while it runs so the caller's stdout stays a clean event channel.
+
+    ``argv`` is the argument vector the program sees as ``sys.argv``
+    while it runs; the host's ``sys.argv`` is restored afterwards.
+    The default is ``[filename]`` — the vector CPython gives
+    ``python3 prog.py`` — or ``["-c"]`` when filename is ``"<iroh>"``,
+    matching CPython's ``python3 -c`` convention. (Before this
+    parameter existed the program saw the *host's* argv, so an
+    argv-driven CLI read the tracer's own arguments, found no command
+    it recognised, and typically exited 2 without doing any work.)
     """
     global _wanted, _depth, _stack, _entered_loops, _target_filename, _out
     global _suspended, _raised
@@ -449,11 +474,11 @@ def trace_code(code, filename="<iroh>", events=None):
             "__name__": "__main__",
             "__file__": filename,
             "__builtins__": __builtins__,
-            "__iroh_loop_test": __iroh_loop_test,
-            "__iroh_for_iter": __iroh_for_iter,
-            "__iroh_if_test": __iroh_if_test,
-            "__iroh_catch": __iroh_catch,
-            "__iroh_assign": __iroh_assign,
+            "_iroh_loop_test": _iroh_loop_test,
+            "_iroh_for_iter": _iroh_for_iter,
+            "_iroh_if_test": _iroh_if_test,
+            "_iroh_catch": _iroh_catch,
+            "_iroh_assign": _iroh_assign,
         }
         old_stdout = sys.stdout
         sys.stdout = sys.stderr
@@ -470,11 +495,25 @@ def trace_code(code, filename="<iroh>", events=None):
             if prog_dir not in sys.path:
                 sys.path.insert(0, prog_dir)
                 inserted_path = True
+        # Same story for sys.argv: CPython hands the program its own
+        # vector (argv[0] the script path as given, the rest the
+        # program's arguments), but the tracer execs in-process, so
+        # swap the vector in for the run and restore the host's in
+        # the finally below — otherwise an argv-driven program reads
+        # the tracer's arguments instead of its own.
+        old_argv = sys.argv
+        if argv is not None:
+            sys.argv = list(argv)
+        elif filename == "<iroh>":
+            sys.argv = ["-c"]
+        else:
+            sys.argv = [filename]
         try:
             exec(compiled, globs)
         finally:
             sys.settrace(old_trace)
             sys.stdout = old_stdout
+            sys.argv = old_argv
             if inserted_path and prog_dir in sys.path:
                 sys.path.remove(prog_dir)
     except SystemExit as exc:
@@ -504,11 +543,16 @@ class _ListWriter:
         pass
 
 
-def trace_file(path, events=None):
-    """Trace the Python file at ``path``; same return as :func:`trace_code`."""
+def trace_file(path, events=None, argv=None):
+    """Trace the Python file at ``path``; same return as :func:`trace_code`.
+
+    ``argv`` is threaded through to :func:`trace_code`; the default
+    there gives the program ``[path]``, the vector ``python3 path``
+    would hand it.
+    """
     with open(path, "r", encoding="utf-8") as handle:
         code = handle.read()
-    return trace_code(code, filename=path, events=events)
+    return trace_code(code, filename=path, events=events, argv=argv)
 
 
 def _print_error(error):
@@ -519,13 +563,22 @@ def _print_error(error):
 
 
 def main(argv=None):
-    """CLI entry point: ``python3 -m iroh.trace [--events ...] prog.py``."""
+    """CLI entry point: ``python3 -m iroh.trace [--events ...] prog.py [args...]``.
+
+    Everything after the file is the traced program's own argument
+    vector (argparse.REMAINDER), so tracer flags must come *before*
+    the file: ``python3 -m iroh.trace --events ALL prog.py --flag``
+    traces prog.py with ``sys.argv == ["prog.py", "--flag"]``.
+    """
     import argparse
 
     parser = argparse.ArgumentParser(
         prog="iroh.trace",
         description="Trace a Python program; stream JSONL events on stdout.")
     parser.add_argument("file", nargs="?", help="Python file to trace")
+    parser.add_argument("args", nargs=argparse.REMAINDER,
+                        help="arguments for the traced program "
+                             "(everything after the file)")
     parser.add_argument("-c", dest="code", default=None,
                         help="Python code to trace (instead of a file)")
     parser.add_argument("--events", default="ALL",
@@ -545,6 +598,7 @@ def main(argv=None):
 
     if args.code is not None:
         code, filename = args.code, "<iroh>"
+        target_argv = None  # trace_code defaults -c runs to ["-c"]
     elif args.file is not None:
         try:
             with open(args.file, "r", encoding="utf-8") as handle:
@@ -554,11 +608,13 @@ def main(argv=None):
                           "message": "Cannot read %s: %s" % (args.file, exc)})
             return 1
         filename = args.file
+        target_argv = [args.file] + list(args.args)
     else:
         parser.print_usage(sys.stderr)
         return 2
 
-    events, error = trace_code(code, filename=filename, events=wanted)
+    events, error = trace_code(code, filename=filename, events=wanted,
+                               argv=target_argv)
     for event in events:
         sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
     if error is not None:
