@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-718%20passing-brightgreen.svg?style=flat-square" alt="718 tests passing" />
+  <img src="https://img.shields.io/badge/tests-822%20passing-brightgreen.svg?style=flat-square" alt="822 tests passing" />
 </p>
 
 <p align="center">
@@ -67,7 +67,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 718 tests: 454 Node + 25 Python + 9 C++ + 230 IrohScript/BASIC
+npm test            # 822 tests: 544 Node + 25 Python + 9 C++ + 244 IrohScript/BASIC
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -198,13 +198,123 @@ Honest limits, in one place.
   another machine forces an uninstall first). The bundled Node
   is v26.13.1 and the binary is 16 KB page safe (measured: PT_LOAD
   alignment 0x4000).
-- **IrohScript:** LOOP has no defined exit rule in the spec, so
-  executing one is an error, not a trace. `HOT_LOOP` and
-  `ZERO_ITERATION_LOOP` can never fire for IrohScript until that
-  rule is decided.
+- **IrohScript:** the conditional `LOOP <Bool-expr> ... END` runs
+  and traces since Amendment A1 (2026-11-21): test-first like IF,
+  one LOOP_TEST per test plus one LOOP_ENTER per loop instance, so
+  `HOT_LOOP` and `ZERO_ITERATION_LOOP` do fire for IrohScript. The
+  legacy bare `LOOP ... END` has no exit rule in the spec and still
+  errors when executed. The lowering patch (Amendment A2, same day)
+  took the rest: the conditional LOOP goes to JavaScript as `while`
+  in `translate()` and `compileIrohscript()`, and a JavaScript
+  `while` comes back as `LOOP <Bool> ... END LOOP`. The for-desugar
+  patch (Amendment A3, later still) took the for-loop too: a
+  JavaScript `for` desugars into the init statement, `LOOP <test>`
+  (True when there is no test), the body, the update statement and
+  `END LOOP` — the JavaScript definition of the construct, so the
+  init-once/test-before-body/update-after-body ordering is exact;
+  and since the flag patch (Amendment A5, 2026-11-22) a JavaScript
+  do-while lowers too, through a minted Bool flag (`LET
+  __do_while_flag_N : Bool = TRUE`, `LOOP <flag>`, the body,
+  `<flag> = <test>`, `END LOOP` — the body runs once before the
+  first test either way, and the test runs once per pass, so
+  runs match the JavaScript exactly; the minted name is checked
+  against the program's identifier set so it cannot collide). The
+  for-of patch (Amendment A6, same day) unrolls the literals: a
+  JavaScript `for-of` over an array or string literal lowers to
+  one pass per item (the first pass declares the loop variable,
+  later passes re-assign it — the flat-scope re-binding the
+  for-desugar makes), because the language has no array type at
+  all; a runtime iterable stays a loud stub, and `for-in` stays a
+  loud stub on every leg by design (objects are outside every v1
+  target surface).
 - **BASIC:** GOTO has no event category, so GOTO loops are invisible
   in the trace (FOR/NEXT is the observable loop). DIM and array
-  reads have no events either.
+  reads have no events either. The WHILE/WEND patch (Amendment A4,
+  same day as A3) opens the classic column: a JavaScript `while`
+  lowers to `WHILE ... WEND` and back, round-trip tested through
+  the interpreter, and a BASIC WHILE program rides every translate
+  leg — JavaScript `while`, Python `while`, the IrohScript `LOOP`
+  and C++ `while` (the nested WHILE/WEND round trip and the
+  compiled-and-run C++ leg both have execution tests). The one
+  loud stub: a call inside a while condition — the WHILE line is
+  re-tested every pass and cannot carry the GOSUB a hoisted call
+  needs. The for-of patch (Amendment A6, 2026-11-22) opens the
+  array walk too: a JavaScript `for-of` over an inline array
+  literal mints a hidden `DIM` and walks it `FOR/NEXT`, a variable
+  declared with an array literal rides its own `DIM` (a
+  translate-time fact — the bootstrap has no LEN at runtime, so
+  a reassigned or unknown iterable is a loud stub), calls inside
+  the literal ride the GOSUB lifts, and a string literal unrolls
+  one pass per character. The same amendment fixed a silent
+  divergence on the C++ column: a string literal in a range-for
+  decays to a char array whose walk included the NUL terminator;
+  it is now wrapped in `std::string`, with an execution test
+  that would catch the stray byte. The GOTO lowering (Amendment
+  A7, same day) closes the stub the BASIC leg always named as
+  its follow-up: a program containing a GOTO lowers its mainline
+  to a program-counter dispatch machine (`__pcw: while (true)
+  switch (__pc)`, one case per basic block, a case at every valid
+  target's line slot — exactly how basic.py's interpreter walks
+  its slots). Backward jumps, the IF GOTO shortcut, GOTO out of
+  a loop, and re-entered loop headers all round-trip against
+  the interpreter; a GOTO into a loop body, into a GOSUB
+  subroutine, or inside a subroutine stays a loud stub. The
+  single-namespace patch (Amendment A8, same day) makes a GOSUB
+  body's variables program-wide, exactly as the interpreter keeps
+  them: a name first declared inside a subroutine hoists to a
+  program-level `var` initialized 0 (or `""` for string names, how
+  an untouched BASIC read evaluates), so a subroutine write is
+  visible to the mainline and the dispatch machine alike, and a
+  counter persists across calls. GOSUB-free programs keep the
+  legacy straight-line output, byte for byte. The unwritten-read
+  patch (Amendment A9, same day) gives reads of never-written
+  variables their BASIC default: a not-yet-declared name read in
+  an expression hoists to a program-level `var` initialized 0
+  (or `""` for strings), and a self-referential first
+  `LET A = A + 1` or `FOR I = I TO 2` does the same, so the
+  lowering matches the interpreter instead of crashing (or
+  running zero passes); each hoisted read carries a named report
+  note, and programs with no unwritten reads keep the previous
+  output byte for byte. On the
+  Python leg the value-parity patches (Amendment A10, same day)
+  heal the two silent wrong-output classes the adversarial
+  battery found: a `&&` / `||` now prints its operand value
+  ("0" or "1", not "false" / "true"; homogeneous real booleans
+  still print true/false byte for byte), and a division keeps
+  its VALUE JS-shaped through the value-level `__iroh_jsdiv`
+  helper (the `__iroh_jsmod` doctrine): `6 / 2` prints "3" not
+  "3.0", the stray float-ness no longer leaks into `f * 2`, and
+  `1e22 / 10` prints "1e+21" exactly like JS. Programs without
+  these shapes keep their previous output byte for byte, and
+  the C++ leg is untouched. And the nested-FOR flat-scope
+  patch (Amendment A11, same day): the inner FOR's loop variable
+  hoists to a program-level var instead of a block-scoped `let`
+  inside the enclosing loop body, so a read after the loops
+  (PRINT I; J) prints the flat value ("43") exactly like the
+  interpreter instead of crashing with ReferenceError, and a
+  self-referential inner bound (FOR J = J TO 2) keeps its flat
+  value across outer passes. The GOSUB and GOTO-machine paths
+  already kept flat scope; programs without a nested FOR keep
+  their emitted code and report byte for byte. And the nested
+  block flat-scope patch (Amendment A12, same day): a LET, DIM
+  or INPUT first declared inside a loop or IF body gets the same
+  treatment - the name hoists to a program-level var and the
+  site becomes a bare assignment, so `FOR A` / `LET X = A` /
+  `NEXT A` / `PRINT X` prints the interpreter's flat value ("2")
+  instead of crashing with ReferenceError, and the same holds for
+  a DIM ("20"), an INPUT ("7,9,9"), a WHILE body ("5"), an IF
+  THEN branch ("5") and a string LET ("n2"). And the
+  print-parity pass (Amendment A13, same day): a printed or
+  stored boolean emits as a ternary to 1/0 and prints "1"/"0"
+  like the interpreter's format_value instead of JavaScript
+  "true"/"false"; the ',' separator between PRINT values appends
+  one space instead of a tab; a trailing ';' or ',' holds the
+  line open like basic.py's pending buffer, completing at the
+  next line-ending PRINT or a prompted INPUT and flushing at the
+  end of the run, in the mainline and inside the GOTO dispatch
+  machine alike; and a folded +/- item in a glued PRINT is
+  parenthesized so `PRINT "a"; 1 + 2` prints "a3" (the old join
+  printed "a12") and `PRINT "a"; 1 = 1` prints "a1".
 - **Translate:** `translate()` runs the program for type evidence
   by default (pass `options.evidence: "none"` to skip it). The
   report carries a `verify` block saying whether the emitted
@@ -232,8 +342,10 @@ Newest first. Hashes live on the release page, not in this file.
   version, the dist hash, and the runtime actually embedded. The
   phone is now a local server (`iroh serve`, port 8471) and a
   laptop joins it as a node (`iroh node`) to run the legs the
-  phone cannot — see `SERVER.md`. 718 tests (454 Node + 25 Python
-  + 9 C++ + 230 IrohScript/BASIC).
+  phone cannot — see `SERVER.md`. The perceptron weights are now
+  defined by `personality-matrix.json`, and the AI bundle includes a
+  read-only SQLite memory catalog. 822 tests (544 Node + 25 Python
+  + 9 C++ + 244 IrohScript/BASIC).
 - **1.1.1 (20 Nov 2026) — the patch.** The trace memory release:
   a finished trace releases its Stage (a 500,013-event trace now
   leaves a 472,976-byte residual heap, down from ~68 MB). Plus
@@ -317,7 +429,7 @@ fact here disagrees with a prose paragraph above, this section wins
 - Engine: IrohRedux 1.1.1 (patched in place, 20 Nov 2026).
   No 1.1.2. No version bump.
 - `dist/iroh-node.js` SHA-256:
-  `5fadb433f801367b965513a5d0d86fb612285404d4ec506eca76b418d7046ea5`
+  `a588fe244fcb4f04e99649f1108d45e00b612ea72d59f76eadb9201bb25d1c50`
 - The dist is self-contained: the parser and codegen dependencies
   (acorn, acorn-walk, astring) are bundled in, not `require`d at
   runtime. A fresh source checkout runs the CLI with no npm install,
@@ -446,7 +558,7 @@ why a missing field must never be read as `total`.
 | javascript | 30 | all categories (the full engine) |
 | python | 6 | ASSIGN, CATCH, CALL, FUNCTION, IF, LOOP |
 | cpp | 2 | CALL, FUNCTION |
-| irohscript | 4 | ASSIGN, CALL, FUNCTION, IF |
+| irohscript | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP (LOOP since Amendment A1) |
 | basic | 5 | ASSIGN, CALL, FUNCTION, IF, LOOP |
 
 ## Findings cap

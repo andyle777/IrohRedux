@@ -12,6 +12,10 @@
 //                             runtime features that needed no syntax change.
 //   tests/trace.test.js     — the modern one-shot SDK: Iroh.trace() /
 //                             traceAsync(), including top-level await.
+//   tests/cjs.test.js       — CommonJS tracing: options.commonjs on
+//                             trace()/traceAsync() (the five bindings,
+//                             module.exports as the result) and the
+//                             CLI's .cjs / --cjs routing.
 //   tests/modules.test.js    — ES modules: Iroh.traceModule().
 //   tests/decorators.test.js — the TC39 decorators proposal.
 //   tests/analyze.test.js    — the 0.8.0 AI analysis layer: findings,
@@ -52,6 +56,8 @@
 //                             that drive a program down each branch, on
 //                             the live wire, and the CLI --synthesize
 //                             flag (with --live streaming).
+//   tests/memory-catalog.test.js — verifies the exported perceptron
+//                             matrix and SQLite catalog.
 //   tests/dist-drift.test.js  — the 1.1.1 dist drift gate (F3): rebuilds
 //                             dist/ into a temp dir and byte-compares
 //                             it against the checked-in dist/.
@@ -84,11 +90,19 @@
 // The TypeScript type test (tests/types.ts) is separate: `npm run test:types`.
 // (The old file was a stub that threw "Not implemented yet".)
 //
-// 1.1.1 (F2): every leg is run with its output captured, then the
-// captured output is printed (so a human sees exactly what they
-// used to see) and parsed into one machine-readable summary line,
+// 1.1.1 (F2): every leg is run with its output captured to a file
+// and parsed into one machine-readable summary line,
 // {"type":"suite-summary","legs":[...]}, printed last and written
-// to test-results/suite-summary.json. A leg whose toolchain is
+// to test-results/suite-summary.json. The captured output itself
+// is never printed in full: a run prints one status line per leg
+// plus the summary line, and a failed leg also prints the last
+// 40 lines of its captured output, which is where the failure
+// evidence lives. Nothing downstream reads the full dump —
+// check:summary consumes the JSON file, not the console — and a
+// dump of hundreds of KB of test-runner protocol frames can kill
+// a CI log stream outright, taking the run's record with it.
+// Capturing to a file rather than a pipe buffer also removes the
+// in-memory size cap on a leg's output. A leg whose toolchain is
 // absent is reported as did-not-run, never as a pass: its skips
 // array names the reason. The process exits non-zero when any leg
 // failed, exactly as before.
@@ -112,16 +126,50 @@ function has(cmd) {
   }
 }
 
-// Run one leg, print its output, and return its summary row. A
-// non-zero exit does not throw here: the failure is recorded in the
-// row, and the process exits non-zero at the end, after every leg
-// has run and the summary is printed.
+// Print the last 40 lines of a leg's captured output. Only a
+// failed leg gets its tail printed: enough to show the failure,
+// bounded so the log stays readable.
+function printLegTail(label, text) {
+  let lines = text.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  console.log("[leg " + label + "] output tail (last 40 lines):");
+  process.stdout.write(lines.slice(-40).join("\n") + "\n");
+}
+
+// Run one leg and return its summary row. The leg's stdout and
+// stderr go straight to a file under test-results/, which is
+// read back for parsing and then deleted; no leg output is held
+// in a pipe buffer, so there is no in-memory cap on its size.
+// Only options.cwd carries over from the call sites — capture is
+// to a file now, so the pipe options they pass (encoding,
+// maxBuffer) no longer apply. A non-zero exit does not throw
+// here: the failure is recorded in the row, and the process
+// exits non-zero at the end, after every leg has run and the
+// summary is printed.
 function runLeg(label, command, args, options, parse) {
-  let result = spawnSync(command, args, options);
-  let text = (result.stdout || "") + (result.stderr || "");
-  process.stdout.write(text);
-  if (!text.endsWith("\n")) process.stdout.write("\n");
+  let dir = path.join(__dirname, "..", "test-results");
+  fs.mkdirSync(dir, { recursive: true });
+  let logPath = path.join(dir, label + "-leg.log");
+  let fd = fs.openSync(logPath, "w");
+  let result = spawnSync(command, args, {
+    cwd: options.cwd,
+    stdio: ["ignore", fd, fd],
+  });
+  fs.closeSync(fd);
+  let text = fs.readFileSync(logPath, "utf8");
+  fs.unlinkSync(logPath);
+  // One line per leg: how the leg's process actually ended. The
+  // exit status alone hides a death by signal, so all three
+  // facts are printed. The captured output itself is parsed,
+  // never dumped (see the header note); a failed leg prints its
+  // tail, below and in the error return.
+  console.log(
+    "[leg " + label + "] status=" + result.status +
+      " signal=" + (result.signal || "none") +
+      " error=" + (result.error ? result.error.message : "none")
+  );
   if (result.error) {
+    printLegTail(label, text);
     return {
       leg: label,
       ran: 0,
@@ -139,6 +187,9 @@ function runLeg(label, command, args, options, parse) {
     row.failed = 1;
     row.skips.push("exit code " + result.status + " with no failure in the parsed output");
   }
+  if (row.failed > 0) {
+    printLegTail(label, text);
+  }
   return row;
 }
 
@@ -155,6 +206,7 @@ legs.push(
       "tests/cli.test.js",
       "tests/modern.test.js",
       "tests/trace.test.js",
+      "tests/cjs.test.js",
       "tests/modules.test.js",
       "tests/decorators.test.js",
       "tests/analyze.test.js",

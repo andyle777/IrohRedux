@@ -172,7 +172,12 @@ trace as one call pair (yields don't re-emit calls), and a program
 importing a sibling module works — the tracer puts the script's
 directory at `sys.path[0]`, as `python3 prog.py` does. The program's
 stdout is redirected to stderr while it runs, so the JSONL stream stays
-clean; the result line is `{"type":"result","value":null}`. Honest
+clean; the result line is `{"type":"result","value":null}`. Every leg
+follows the same rule, the JavaScript one included: the CLI reroutes a
+traced JavaScript program's `console.log` / `console.info` to stderr
+for the duration of the run (the trace runs in-process, so the global
+console is swapped, then restored), so stdout never mixes program
+output with event lines. Honest
 limits: per-assignment events fire for simple Name targets only
 (tuple targets, attributes and subscripts are blind spots, and the
 event carries the post-assignment value, unlike JS compound
@@ -184,10 +189,17 @@ IrohScript (stdlib only, `irohscript/src/tracer.py`): hooks in the IRX
 interpreter — function calls (arguments, return, depth), `IF` tests
 (`IF_TEST`), assignments (`ASSIGN`). A one-sided branch analyzes to
 `ONE_SIDED_BRANCH`, a 25-deep recursion to `DEEP_RECURSION`. Honest
-limits: `LOOP` has no defined exit rule in the spec, so executing one
-is an error, not a trace — `HOT_LOOP` / `ZERO_ITERATION_LOOP` can never
-fire for IrohScript until that rule is decided; `INTENT` has no event
-category; a call that raises has no `CALL_END` / `LEAVE`.
+limits: the conditional `LOOP <Bool-expr>` runs and traces since
+Amendment A1 (`HOT_LOOP` / `ZERO_ITERATION_LOOP` now fire); the
+legacy bare `LOOP` still errors when executed (the spec shows the
+form, not the rule). Since the lowering patch (Amendment A2,
+2026-11-21) the conditional LOOP exchanges with JavaScript `while`
+in both translate directions, and since the for-desugar patch
+(Amendment A3, later the same day) a JavaScript for-loop desugars
+into init + `LOOP <test>` + update too (and a do-while lowers since
+Amendment A5, through a minted Bool flag that starts TRUE and is
+rewritten from the test at the end of every body pass). `INTENT` has no event category; a call that raises
+has no `CALL_END` / `LEAVE`.
 
 BASIC (stdlib only, `irohscript/src/basic.py` + `src/basic_trace.py`):
 a small dedicated interpreter — `FOR`/`NEXT` loops (`LOOP_TEST` /
@@ -201,7 +213,54 @@ so `GOTO` loops are invisible in the trace; `DIM` and array reads have
 no events. The v1 subset is LET, PRINT, IF/THEN/ELSE, FOR/NEXT,
 WHILE/WEND, GOTO, GOSUB/RETURN, INPUT, DIM/arrays, END/STOP — anything
 else (DATA/READ, DEF FN, built-in functions) is a clear error naming
-the construct.
+the construct. Since the WHILE/WEND patch (Amendment A4, 2026-11-21)
+WHILE/WEND also translates both ways with a JavaScript `while`
+(a call inside the condition stays a loud, named stub — the WHILE
+line is re-tested every pass), and a BASIC WHILE program rides
+every translate leg from there: JavaScript `while`, Python
+`while`, the IrohScript `LOOP`, C++ `while` — nested WHILE/WEND
+included, each round trip executed in the tests. And since the
+for-of patch (Amendment A6, 2026-11-22) a JavaScript `for-of`
+rides both family legs too: to BASIC an array literal lowers to a
+minted DIM walked FOR/NEXT (a variable joins only while it holds
+its original literal — the bootstrap has no LEN at runtime), a
+string literal unrolls per character, and IrohScript unrolls
+literals per item (no array type exists there). `for-in` stays a
+loud stub everywhere by design: no target has an object surface.
+The C++ leg also gained a fix that day: a string literal in a
+range-for used to walk the NUL terminator too; it is wrapped in
+`std::string` now, with an execution test. And the GOTO lowering
+(Amendment A7, same day): a BASIC program with a GOTO lowers its
+mainline to a program-counter dispatch machine (`__pcw:
+while/switch` on `__pc`, one case per basic block), so GOTO
+chains, IF GOTO shortcuts, and GOTO escapes out of loop bodies
+round-trip against the interpreter — while a GOTO into a loop
+body or into a subroutine stays a loud, named stub. And the
+single-namespace patch (Amendment A8, same day): a variable
+declared inside a GOSUB body is program-wide, the way the
+interpreter's one vars dict keeps it — the lowering hoists it to
+a program-level `var` initialized 0 (or `""` for strings), so
+sub writes, the mainline, and the machine all see the same
+variable, and a GOSUB counter persists across calls. And the
+unwritten-read patch (Amendment A9, same day): reading a
+never-written variable prints 0 ("" for a string name) exactly
+like the interpreter instead of crashing, and `LET A = A + 1`
+counts from 0, `FOR I = I TO 2` runs from 0 to 2. And the Python leg's
+value-parity patch (Amendment A10, same day): console.log(a && b)
+prints the operand ("0"), not "false", and 6 / 2 prints "3",
+not "3.0". And the nested-FOR
+flat-scope patch (Amendment A11, same day): after nested
+FOR I / FOR J loops, PRINT I; J prints the interpreter's flat
+value ("43") instead of crashing with ReferenceError. And the
+nested block flat-scope patch (Amendment A12, same day): a LET,
+DIM or INPUT first declared inside a loop or IF body hoists flat
+too, so `FOR A` / `LET X = A` / `NEXT A` / `PRINT X` prints "2"
+like the interpreter instead of crashing. And the print-parity
+pass (Amendment A13, same day): printed booleans print "1"/"0"
+like the interpreter instead of JavaScript "true"/"false",
+`PRINT 1, 2` separates values with one space, a trailing ';' or
+',' holds the line open until the next PRINT or the end of the
+run, and `PRINT "a"; 1 + 2` prints "a3".
 
 C++ (`cpp/iroh_trace_rt.cpp`): the program is compiled with
 `-finstrument-functions -rdynamic -O0` and linked against the runtime
@@ -377,7 +436,7 @@ node cli/iroh.js doctor
 #   python: ran 25, failed 0, skipped 0
 #   ...
 # Toolchains: node v24.22.1, python3 3.12.3, g++ ...
-# dist: iroh-node.js 5fadb433f801, ...
+# dist: iroh-node.js a588fe244fcb, ...
 ```
 
 `iroh doctor` prints the last recorded test run (from
@@ -596,7 +655,7 @@ fact here disagrees with a prose paragraph above, this section wins
 
 - Engine: IrohRedux 1.1.1 (patched in place, 20 Nov 2026). No
   1.1.2. No version bump. `dist/iroh-node.js` SHA-256:
-  `5fadb433f801367b965513a5d0d86fb612285404d4ec506eca76b418d7046ea5`.
+  `a588fe244fcb4f04e99649f1108d45e00b612ea72d59f76eadb9201bb25d1c50`.
 - Ask for JSON. Never parse console prose; it is for humans and
   will change. Event streams are JSON lines, one object per line,
   with the `language` field always set.

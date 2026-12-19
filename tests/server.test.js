@@ -177,10 +177,13 @@ test("server: a leg no node can run returns an honest 503, never a faked result"
 
 test("server+node: a Python leg delegated to a node matches a local run", async (t) => {
   let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"] });
-  t.after(() => handle.close());
   let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // Teardown order matters (t.after runs in registration order):
+  // kill the node first, then close the server. Closing first
+  // used to hang: server.close() waits for the node's keep-alive
+  // long-poll socket, and the node re-polls on it at once.
   t.after(() => {
     try {
       nodeProc.kill("SIGTERM");
@@ -188,6 +191,7 @@ test("server+node: a Python leg delegated to a node matches a local run", async 
       // Already gone.
     }
   });
+  t.after(() => handle.close());
   // Wait until the server sees the node (registration is the proof
   // the long-poll loop is alive).
   await waitFor(async () => {
@@ -213,6 +217,47 @@ test("server+node: a Python leg delegated to a node matches a local run", async 
   assert.deepEqual(res.body.result, local.result);
 });
 
+test("server: close() resolves while a node is still long-polling", async (t) => {
+  // Regression: close() used to hang forever when a node was
+  // mid-poll, because server.close() waits for the keep-alive
+  // poll socket and the node re-polls on it at once. The node is
+  // deliberately left alive here — close() must resolve anyway.
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"] });
+  let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { nodeProc.kill("SIGTERM"); } catch (e) { /* already gone */ }
+  });
+  await waitFor(async () => {
+    let health = await request(handle.port, "GET", "/health");
+    return health.body.nodes === 1;
+  }, 15000, "node registration");
+  // The node's first poll starts right after registration and is
+  // held for longPollMs (1000 ms), so 100 ms in it is definitely
+  // in flight — the state close() used to deadlock on.
+  await new Promise((r) => setTimeout(r, 100));
+  // Assert the race outcome, not the later state: a close() that
+  // only resolves once the node is killed must still fail here.
+  // The timeout is unref'd: a ref'd 10 s timer would hold the
+  // test file's process open for the full 10 s even after the
+  // test passes (the listening server keeps the loop alive until
+  // the race settles, so the timer still fires on old code).
+  let timer;
+  let outcome = await Promise.race([
+    handle.close().then(() => "closed"),
+    new Promise((r) => { timer = setTimeout(() => r("timeout"), 10000); if (timer.unref) timer.unref(); }),
+  ]);
+  if (outcome === "timeout") {
+    // Old code: close() never resolves while the node polls. Kill
+    // the node so the server can still shut down cleanly, then
+    // report the failure instead of hanging the file.
+    nodeProc.kill("SIGTERM");
+    await handle.close();
+  }
+  assert.equal(outcome, "closed", "handle.close() did not resolve while a node was polling");
+});
+
 test("server: --token requires x-iroh-token on executing routes, /health stays open", async (t) => {
   let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: "secret123" });
   t.after(() => handle.close());
@@ -220,6 +265,12 @@ test("server: --token requires x-iroh-token on executing routes, /health stays o
   assert.equal(noToken.status, 401);
   let wrongToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "nope");
   assert.equal(wrongToken.status, 401);
+  // Self-scan round 3, gap 10a: checkToken now uses
+  // crypto.timingSafeEqual with a length guard. A same-length
+  // wrong token exercises the constant-time path (a different-
+  // length token only exercises the guard); it must still 401.
+  let sameLengthWrongToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "secret124");
+  assert.equal(sameLengthWrongToken.status, 401);
   let withToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "secret123");
   assert.equal(withToken.status, 200);
   assert.equal(withToken.body.result, 1);
@@ -251,4 +302,322 @@ test("security: worker polling requires its issued session", async t => {
   assert.equal(typeof r.body.session,"string");
   assert.equal((await request(h.port,"GET","/jobs?node=test-worker")).status,403);
   assert.equal((await request(h.port,"POST","/nodes",{id:"test-worker",legs:[]})).status,409);
+});
+
+// Self-scan round 3, bug 3: lib/leg.js wrote translate input to the
+// CLI's stdin with no 'error' listener on child.stdin (only
+// child.on("error"), which covers spawn failure, not the stdin
+// stream). A CLI that exits immediately + input larger than the
+// ~64 KiB pipe buffer raised an uncaught EPIPE in the HOST process
+// — runLeg never resolved and, through the server, the whole server
+// died. runLeg must resolve with a leg error instead. (On the old
+// code this test does not fail politely: the uncaught EPIPE kills
+// the test process itself — which is exactly the bug.)
+test("server: runLeg translate against an immediately-exiting CLI resolves with an error, not an uncaught EPIPE", async () => {
+  const { runLeg } = require("../lib/leg");
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-leg-epipe-"));
+  let cli = path.join(dir, "exit-fast.cjs");
+  fs.writeFileSync(cli, "process.exit(0);\n", "utf8");
+  try {
+    let out = await runLeg({
+      operation: "translate",
+      language: "javascript",
+      code: "x".repeat(200 * 1024),
+      from: "javascript",
+      to: "python",
+      cliPath: cli,
+      timeoutMs: 10000,
+    });
+    assert.ok(out.error, "a leg whose CLI died before reading stdin must report an error");
+    assert.match(out.error.message, /Could not write to the CLI|Could not run the CLI|exited with code/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Self-scan round 3.1, item 2: the dead-waiter requeue (fix B) only
+// screened sockets that were already dead at check time. A socket
+// that dies after the check but before the write lands was still
+// lost — the job sat "waiting" until the job timer failed it with a
+// 504. deliverJob now watches the write (end callback + response
+// 'close') and requeues the job on a detected failure.
+//
+// The test is fault-injection, not network timing, on purpose: a
+// real socket kill races the server's close handling, and on
+// loopback the FIN is processed first every time (20/20 trials),
+// so the old code passed vacuously. The patch below destroys the
+// poll socket inside ServerResponse.prototype.end — after the
+// destroyed-check has passed, before the job bytes are written —
+// which is exactly the window the fix closes. It is one-shot, scoped
+// to GET /jobs poll responses, and restored in the finally.
+test("server: a job handed to a poll socket that dies before the write lands is requeued, not lost to a 504", async (t) => {
+  const NODE_ID = "fake-node-31";
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 2000 });
+  t.after(() => handle.close());
+  let origEnd = http.ServerResponse.prototype.end;
+  let sabotageArmed = false;
+  http.ServerResponse.prototype.end = function (...args) {
+    let req = this.req;
+    if (sabotageArmed && req && req.method === "GET" && typeof req.url === "string" && req.url.indexOf("/jobs?node=") === 0) {
+      sabotageArmed = false;
+      try { if (this.socket) this.socket.destroy(); } catch (e) { /* already gone */ }
+    }
+    return origEnd.apply(this, args);
+  };
+  // A minimal fake node: registers, long-polls, re-polls at once on
+  // any poll failure or empty hold, and answers each job with a
+  // canned trace result. It runs the leg for real nowhere — the
+  // point here is redelivery of the job, not leg execution.
+  let stopped = false;
+  let currentPoll = null;
+  let session = null;
+  function postResult(job) {
+    return new Promise((resolve, reject) => {
+      let payload = JSON.stringify({ lease: job.lease, result: { events: [], result: 2 } });
+      let req = http.request(
+        { host: "127.0.0.1", port: handle.port, path: "/jobs/" + job.id + "/result", method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-session": session } },
+        (res) => { res.on("data", () => {}); res.on("end", resolve); }
+      );
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+  }
+  function pollOnce() {
+    if (stopped) return;
+    currentPoll = http.request(
+      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-session": session } },
+      (res) => {
+        let chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          currentPoll = null;
+          if (stopped) return;
+          let parsed = null;
+          try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch (e) { pollOnce(); return; }
+          if (parsed && parsed.job) {
+            postResult(parsed.job).then(() => pollOnce()).catch(() => pollOnce());
+            return;
+          }
+          pollOnce();
+        });
+      }
+    );
+    currentPoll.on("error", () => { currentPoll = null; if (!stopped) pollOnce(); });
+    currentPoll.end();
+  }
+  try {
+    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] });
+    assert.equal(reg.status, 200, JSON.stringify(reg.body).slice(0, 200));
+    session = reg.body.session;
+    pollOnce();
+    // Let the poll reach the server and be held before the job
+    // arrives, so the delivery goes through the held-waiter path.
+    await new Promise((r) => setTimeout(r, 250));
+    sabotageArmed = true;
+    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+    let outcome = await Promise.race([
+      trace,
+      new Promise((r) => setTimeout(() => r("timeout"), 15000)),
+    ]);
+    assert.notEqual(outcome, "timeout", "the trace never resolved — the job was lost to a dead waiter");
+    // Old code: the job was handed to the sabotaged socket and sat
+    // "waiting" until the 2000 ms job timer failed it: 504.
+    // Fixed code: the failed write requeues the job, the node
+    // re-polls, and the same job comes back: 200 with the node's
+    // canned result.
+    assert.equal(outcome.status, 200, JSON.stringify(outcome.body).slice(0, 300));
+    assert.equal(outcome.body.ranOn, NODE_ID);
+    assert.equal(outcome.body.result, 2);
+  } finally {
+    stopped = true;
+    if (currentPoll) { try { currentPoll.destroy(); } catch (e) { /* already gone */ } }
+    http.ServerResponse.prototype.end = origEnd;
+  }
+});
+
+// Self-scan round 3.1 follow-up (item 7), closed in the Track A
+// round: a delivery write the kernel accepted reported success even
+// when the node never read the job — the job then sat "waiting"
+// until the job timer failed it with a 504. deliverJob now records
+// a completed write in `unacked`, and the /jobs handler re-offers
+// a still-waiting unacked job when its node polls again (under the
+// poll protocol a node re-polls only after posting a result or
+// after a failed poll/result path, so a fresh poll means the
+// delivery never took effect there). The fake node below models
+// the loss at the application layer — it reads the job, drops it
+// without posting a result, and polls again — which is
+// deterministic, unlike a kernel-level kill. Fails on the old code
+// (the second poll is held, the job timer fires: 504) and passes
+// on the fixed one (the same job is delivered twice and the trace
+// resolves 200).
+test("server: a job whose delivery the node never acts on is re-offered when the node polls again", async (t) => {
+  const NODE_ID = "fake-node-tracka7";
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 3000 });
+  t.after(() => handle.close());
+  let stopped = false;
+  let currentPoll = null;
+  let session = null;
+  let deliveries = [];
+  function postResult(job) {
+    return new Promise((resolve, reject) => {
+      let payload = JSON.stringify({ lease: job.lease, result: { events: [], result: 2 } });
+      let req = http.request(
+        { host: "127.0.0.1", port: handle.port, path: "/jobs/" + job.id + "/result", method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-session": session } },
+        (res) => { res.on("data", () => {}); res.on("end", resolve); }
+      );
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+  }
+  function pollOnce() {
+    if (stopped) return;
+    currentPoll = http.request(
+      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-session": session } },
+      (res) => {
+        let chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          currentPoll = null;
+          if (stopped) return;
+          let parsed = null;
+          try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch (e) { pollOnce(); return; }
+          if (parsed && parsed.job) {
+            deliveries.push(parsed.job.id);
+            // Drop the FIRST delivery without a result — the
+            // kernel-accepted, never-acted-on case. Answer any
+            // redelivery properly.
+            if (deliveries.length === 1) { pollOnce(); return; }
+            postResult(parsed.job).then(() => pollOnce()).catch(() => pollOnce());
+            return;
+          }
+          pollOnce();
+        });
+      }
+    );
+    currentPoll.on("error", () => { currentPoll = null; if (!stopped) pollOnce(); });
+    currentPoll.end();
+  }
+  try {
+    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] });
+    assert.equal(reg.status, 200, JSON.stringify(reg.body).slice(0, 200));
+    session = reg.body.session;
+    pollOnce();
+    await new Promise((r) => setTimeout(r, 250));
+    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+    let outcome = await Promise.race([
+      trace,
+      new Promise((r) => setTimeout(() => r("timeout"), 15000)),
+    ]);
+    assert.notEqual(outcome, "timeout", "the trace never resolved — the unacted delivery was not recovered");
+    assert.equal(outcome.status, 200, JSON.stringify(outcome.body).slice(0, 300));
+    assert.equal(outcome.body.ranOn, NODE_ID);
+    assert.equal(outcome.body.result, 2);
+    assert.equal(deliveries.length, 2, "the same job must be delivered exactly twice: the lost delivery and the re-offer");
+    assert.equal(deliveries[0], deliveries[1], "the re-offer must be the same job, not a new one");
+  } finally {
+    stopped = true;
+    if (currentPoll) { try { currentPoll.destroy(); } catch (e) { /* already gone */ } }
+  }
+});
+
+// Triage follow-up (2026-12-15): the re-offer above closed the
+// lost-delivery case but left a duplicate-execution exposure — a
+// node that RAN the job and lost only its result post polls again,
+// was re-offered the job, and ran it a second time; safety rested
+// on "the legs are pure" plus first-result-wins. lib/node.js now
+// remembers the outcomes it has produced and re-posts the stored
+// outcome on a re-offer instead of re-running. This test drives
+// the REAL node (a driver child that requires lib/node.js) with
+// one fault injected: the node's first POST /jobs/:id/result is
+// replaced by a request that fails before anything is sent — the
+// ran-but-lost-result case, deterministically. The job's Python
+// code appends a line to a counter file on every execution, so
+// the execution count is observable: the fixed node leaves
+// exactly one line; the old one left two.
+test("server+node: a job whose result post is lost is re-offered but NOT re-executed", async (t) => {
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 30000 });
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-node-reoffer-"));
+  let counter = path.join(dir, "counter.txt");
+  let driver = path.join(dir, "driver.js");
+  fs.writeFileSync(driver, [
+    "\"use strict\";",
+    "const http = require(\"node:http\");",
+    "const { EventEmitter } = require(\"node:events\");",
+    "const realRequest = http.request;",
+    "let sabotaged = false;",
+    "http.request = function (options, cb) {",
+    "  let p = options && options.path;",
+    "  if (!sabotaged && options && options.method === \"POST\" && typeof p === \"string\" && /^\\/jobs\\/[^/]+\\/result$/.test(p)) {",
+    "    sabotaged = true;",
+    "    let fake = new EventEmitter();",
+    "    fake.write = () => true;",
+    "    fake.destroy = () => {};",
+    "    fake.setTimeout = () => {};",
+    "    fake.end = () => { process.nextTick(() => fake.emit(\"error\", new Error(\"injected: result post lost\"))); };",
+    "    return fake;",
+    "  }",
+    "  return realRequest.apply(this, arguments);",
+    "};",
+    "const { runNode } = require(process.env.IROH_NODE_LIB);",
+    "runNode({ server: \"127.0.0.1:\" + process.env.IROH_TEST_PORT });",
+    "",
+  ].join("\n"));
+  let nodeProc = spawn(process.execPath, [driver], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: Object.assign({}, process.env, {
+      IROH_TEST_PORT: String(handle.port),
+      IROH_NODE_LIB: path.join(__dirname, "..", "lib", "node.js"),
+      IROH_TEST_COUNTER: counter,
+    }),
+  });
+  t.after(() => {
+    try { nodeProc.kill("SIGTERM"); } catch (e) { /* already gone */ }
+  });
+  t.after(() => handle.close());
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort */ } });
+  await waitFor(async () => {
+    let health = await request(handle.port, "GET", "/health");
+    return health.body.nodes === 1;
+  }, 15000, "node registration");
+  let code =
+    "import os\n" +
+    "with open(os.environ[\"IROH_TEST_COUNTER\"], \"a\") as f:\n" +
+    "    f.write(\"x\\n\")\n" +
+    "print(42)\n";
+  let outcome = await Promise.race([
+    request(handle.port, "POST", "/trace", { language: "python", code: code }),
+    new Promise((r) => setTimeout(() => r("timeout"), 45000)),
+  ]);
+  assert.notEqual(outcome, "timeout", "the trace never resolved — the re-offer recovery broke");
+  assert.equal(outcome.status, 200, JSON.stringify(outcome.body).slice(0, 300));
+  assert.notEqual(outcome.body.ranOn, "local");
+  let runs = fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").split("\n").filter(Boolean) : [];
+  assert.equal(runs.length, 1, "the job must execute exactly once; its lost result post is re-posted, not re-run (counter lines: " + runs.length + ")");
+});
+
+// Self-scan round 3, bug 9: lib/node.js parseServer split on ":"
+// and required exactly two parts, so --server ::1:8471 and
+// --server [::1]:8471 both threw, even though lib/serve.js accepts
+// "::1" as a loopback host; and host:99999 was accepted and then
+// failed forever in the reconnect backoff loop. Bracketed and bare
+// IPv6 must parse, and out-of-range ports must be rejected up front.
+test("server: parseServer accepts IPv6 hosts and rejects out-of-range ports", () => {
+  const { parseServer } = require("../lib/node");
+  assert.deepEqual(parseServer("[::1]:8471"), { host: "::1", port: 8471 });
+  assert.deepEqual(parseServer("::1:8471"), { host: "::1", port: 8471 });
+  assert.deepEqual(parseServer("2001:db8::1:8471"), { host: "2001:db8::1", port: 8471 });
+  assert.deepEqual(parseServer("192.168.1.5:8471"), { host: "192.168.1.5", port: 8471 });
+  assert.deepEqual(parseServer("localhost:1"), { host: "localhost", port: 1 });
+  assert.deepEqual(parseServer("localhost:65535"), { host: "localhost", port: 65535 });
+  assert.throws(() => parseServer("host:99999"), /port must be 1-65535/);
+  assert.throws(() => parseServer("host:0"), /port must be 1-65535/);
+  assert.throws(() => parseServer("host:65536"), /port must be 1-65535/);
+  assert.throws(() => parseServer("host:abc"), /numeric port/);
+  assert.throws(() => parseServer("[::1]"), /host:port/);
+  assert.throws(() => parseServer("::1"), /host:port/);
+  assert.throws(() => parseServer(""), /host:port/);
 });

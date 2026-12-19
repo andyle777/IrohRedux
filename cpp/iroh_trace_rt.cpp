@@ -468,9 +468,14 @@ void __cyg_profile_func_exit(void* this_fn, void* /* call_site */) {
   const char* file = nullptr;
   const char* mangled = nullptr;
   bool named = resolve_name(this_fn, name, sizeof(name), &file, &mangled);
-  emit("FUNCTION_CALL_END", "CALL", "after", this_fn,
-       named ? name : nullptr, file, g_depth);
+  // Order matches the JavaScript runtime: the frame-exit event
+  // (FUNCTION_LEAVE, or FUNCTION_RETURN when a return statement
+  // fires) always precedes FUNCTION_CALL_END in a JS trace. The
+  // native runtime cannot observe return statements, so every exit
+  // is a LEAVE — but it is emitted first, like the JS one.
   emit("FUNCTION_LEAVE", "FUNCTION", "leave", this_fn,
+       named ? name : nullptr, file, g_depth);
+  emit("FUNCTION_CALL_END", "CALL", "after", this_fn,
        named ? name : nullptr, file, g_depth);
 }
 

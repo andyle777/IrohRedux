@@ -17,9 +17,9 @@ const Iroh = require("../dist/iroh-node.js");
 
 const CLI = path.join(__dirname, "..", "cli", "iroh.js");
 
-// g++-dependent tests skip (with a reason on boxes without
-// g++ — skipped, not failed, the same honest rule the leg
-// runner applies to the cpp leg itself.
+// g++-dependent tests skip (with a reason naming g++) on boxes
+// without g++ — skipped, not failed, the same honest rule the
+// leg runner applies to the python and cpp legs themselves.
 const cppOnBox = hasCommand("g++");
 
 function runCli(code, args) {

@@ -195,6 +195,28 @@ test("decorator: undecorated accessor field reads and writes", () => {
   assert.deepEqual(result, [1, 5]);
 });
 
+test("decorator: undecorated accessor with a computed key evaluates the key once", () => {
+  // The desugar builds a get/set pair; without the key temp the
+  // computed key was cloned into both elements and ran twice.
+  let { result } = Iroh.trace(`
+    let calls = 0;
+    function key() { calls++; return "x"; }
+    class C { accessor [key()] = 1; }
+    let c = new C();
+    c.x = 7;
+    [calls, c.x];
+  `);
+  assert.deepEqual(result, [1, 7]);
+  // Static, same shape.
+  let r2 = Iroh.trace(`
+    let calls = 0;
+    function key() { calls++; return "x"; }
+    class C { static accessor [key()] = 3; }
+    [calls, C.x];
+  `);
+  assert.deepEqual(r2.result, [1, 3]);
+});
+
 test("decorator: undecorated static accessor field reads and writes", () => {
   let { result } = Iroh.trace(`
     class C { static accessor y = 2; }
