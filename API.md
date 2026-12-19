@@ -327,9 +327,31 @@ forces the tracer (default: inferred from the file extension).
 `--translate python|cpp|javascript` translates instead of tracing;
 `--from python|cpp|javascript` is the source language (default: by
 file extension). `--translate` cannot be combined with `--live`,
-`--scan`, `--analyze`, or `--direct`. `--version` prints one line:
+`--scan`, `--analyze`, or `--direct`. `--cjs` traces a CommonJS
+file (`.cjs`, or a CommonJS `.js` with the flag) through
+`Iroh.traceAsync()` with the five CommonJS bindings provided.
+`--max-events N` caps the recorded events and errors the run
+past the cap; `--verify` traces twice and diffs the two runs
+(JavaScript legs). `--synthesize --entry <fn>` synthesises inputs
+for an entry function, `--seeds '[[5]]'` seeds the argument sets,
+`--max-runs 50` caps the runs. `--version` prints one line:
 version, dist hash, embedded runtime. `-h` / `--help` prints usage.
 Unknown options exit 2 with usage on stderr.
+
+Subcommands: `iroh capabilities [--json]` prints one row per
+language leg and per syntax feature — available, or unavailable
+and why. `iroh doctor` prints the recorded suite summary (from
+the last `npm test` run), the live toolchain versions, the dist
+hash, and the capabilities. `iroh serve [--port 8471]
+[--host 0.0.0.0] [--token T]` starts the local server (see
+SERVER.md): it serves /trace, /analyze, /scan, /translate,
+/capabilities and /health as JSON over the local network, runs
+the legs this box can run, and delegates the rest to connected
+nodes; `--token` requires the header `x-iroh-token` on every
+executing route. `iroh node --server <host:port> [--token T]`
+connects this machine to a server as a worker node: it
+registers the legs this box can run, long-polls for jobs, runs
+each job with the local CLI, and posts the result back.
 
 ``safeValue(value, depth, seen)``: Serializes a runtime value safely —
 depth-capped, circular references marked `"[Circular]"`, functions as
@@ -770,10 +792,14 @@ every flag in `iroh --help` appears in it.
 - Engine: IrohRedux 1.0.1 (patched in place, 20 Nov 2026). No
   1.1.2. No version bump. The engine is unchanged by the patch.
   `dist/iroh-node.js` SHA-256:
-  `5b9fd66c1bd2cbecfc06a45bcd4e7c3bd003f05084e9cf41fa1cebe994dcc040`.
+  `0148fccdef55472e267eb4be3a3dd7b1c7ef72b7b7998ce6fa54944d8851c647`.
 - Ask for JSON. Never parse console prose; it is for humans and
   will change. Event streams are JSON lines, one object per line,
-  with the `language` field always set.
+  with the `language` field always set. A CLI trace's stdout is
+  exactly those JSON lines on every leg: the traced program's own
+  prints (`console.log` / `print` / `std::cout`) are rerouted to
+  stderr while it runs, so one JSON parse per line never trips on
+  program output.
 - Event line:
   `{"type":"event","event":"FUNCTION_CALL","category":"CALL",
   "trigger":"before","language":"javascript","hash":11,"indent":1,"name":"factorial",
@@ -786,8 +812,9 @@ every flag in `iroh --help` appears in it.
   a list of `{code, severity, message, evidence, neuron}`.
   `summary` carries `{events, findings, warnings, language,
   infos, neuron {label, score}, maxCallDepth, distinctRegions,
-  findingsTruncated}`. There is NO `unclosedFrames` field in
-  1.0.1 — do not look for it.
+  findingsTruncated, unclosedFrames}`. (`unclosedFrames` came to
+  this line with the Dec 2026 backport; the Nov 2026 shipment did
+  not have it.)
 - `--translate` result (one line):
   `{type:"translation", from, to, code, report}`. `report`
   carries `{ok, from, to, staticOnly, clean, assumptions,
@@ -798,24 +825,29 @@ every flag in `iroh --help` appears in it.
   trip, then `live-summary` (batch-equal findings, scores,
   vectors). `--direct` lines: `directive` as the guard acts, then
   `direct-summary` (findings, directive audit log, analysis).
-- Coverage is fired / 30 for every language in 1.0.1 — the
-  JavaScript category model, applied to all tracers. There is no
-  `reachable` field. A C++ trace at 2 of 30 is complete at
-  function level, not 28 short; a Python trace fires ASSIGN,
+- Coverage denominators are per-tracer reachable sets on this
+  line since the Dec 2026 backport (JavaScript 30, Python 6,
+  C++ 2, IrohScript/BASIC 5); `scores.coverage` carries a
+  `reachable` field. A C++ trace at 2 of 2 reachable is complete
+  at function level, not 28 short; a Python trace fires ASSIGN,
   CATCH, CALL, FUNCTION, IF, LOOP.
 - Findings cap: findings are capped at 200.
   `summary.findingsTruncated` is the dropped count. If
   `findingsTruncated > 0`, the finding list is a prefix, not the
   whole set — say so when you report it. Any score derived from
   the list is a score over a prefix.
-- Memory model: a finished trace does NOT release its Stage in
-  1.0.1 — the Stage stays registered in `Iroh.stages` and its
-  listeners keep the trace alive. There is no `Stage.release`
-  and no `releaseTraceRun` in this generation. Full model:
-  `docs/memory.md` in the repo, `txt/memory.md` in the AI bundle.
+- Memory model: a finished trace releases its Stage on this
+  line since the Dec 2026 backport (`Stage.release` /
+  `releaseTraceRun`); as shipped in Nov 2026 it stayed
+  registered in `Iroh.stages`. Full model: `docs/memory.md` in
+  the repo, `txt/memory.md` in the AI bundle.
 - CLI flags (every flag in `iroh --help`): `--events`,
-  `--no-result`, `--file`, `--module`, `--analyze`, `--scan`,
-  `--include-events`, `--live`, `--direct`, `--lang`,
-  `--translate`, `--from`, `--version`, `-h`, `--help`.
+  `--no-result`, `--file`, `--module`, `--cjs`, `--analyze`,
+  `--scan`, `--include-events`, `--live`, `--direct`, `--lang`,
+  `--translate`, `--from`, `--max-events`, `--verify`,
+  `--synthesize`, `--entry`, `--seeds`, `--max-runs`,
+  `--version`, `-h`, `--help`. Subcommands: `capabilities`
+  (`--json`), `doctor`, `serve` (`--port`, `--host`, `--token`),
+  `node` (`--server`, `--token`).
 - Works offline — no network required. No artifact phones home,
   checks for updates, or downloads at first run.
