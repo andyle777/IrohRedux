@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- 1.0.1 backport (Dec 2026, in place, same version, no version
+  bump): the functional delta of the 1.1.0 and 1.1.1 lines
+  carried back to this line. The IrohScript subsystem entire
+  (foundation rework, Amendments A1–A13, math-builtin parity
+  61592d4, BASIC WHILE/WEND), the C++ port (00daab7 + e986048 +
+  d36589e), the Python tracer fixes (7dd220e class-body crash,
+  e9ed73f), the 15 Dec silent-mistranslation campaign (be37989)
+  with its dependency block (self-scan rounds 3/3.1, 2cbf2a6),
+  the 16 Dec translator sweep + CommonJS tracing (fa7349c), the
+  server/node architecture (lib/leg.js, lib/node.js,
+  lib/serve.js, `iroh serve` / `iroh node`, SERVER.md), and the
+  F-series (capabilities + `iroh capabilities`, suite summary +
+  `iroh doctor`, dist drift gate, per-tracer coverage reachable
+  denominators). Trace Stage release and `--max-events` /
+  `--verify` (100e532 remainder) included. Suite: 994 tests,
+  0 failures (700 Node + 33 Python + 252 IrohScript + 9 C++),
+  up from the 359 this line shipped with in Nov 2026. This
+  entry supersedes three claims in the Nov 2026 patch entry
+  below: this tree DOES have a lib/, `iroh serve` DOES exist
+  here now, and Stage.release IS present. Not carried: the #32
+  AI interoperability bridge feature and its tests (excluded by
+  ruling — there is no 1.2.1), and master's 0153942 hardening
+  (this line keeps its own f34f082 native-runner bounds
+  instead). Still open, on every line including master: the
+  C++ tracer cannot see top-level globals; no fix exists.
+  The binary memory catalog was regenerated locally (10
+  documents, engine 1.0.1); it cannot ride a text-only push and
+  is uploaded separately, as on the other patch lines.
+
 - 1.0.1 patch (in place, same version, no 1.1.2, no version bump):
   APK shell Fix B: Node ships as `lib/arm64-v8a/libnode.so`
   (bundled Node v26.13.1), `extractNativeLibs=true`, targetSdk 34,
@@ -54,8 +83,8 @@ is now 348 tests (314 Node + 25 Python + 9 C++).
   is a double (plain `%` for ints); Python → JS emits the floored form
   `((l % r) + r) % r` and the old `noteOnce("mod", ...)` warning is
   gone — the warning was a confession, not a fix. Probed: `-5 % 3`
-  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives -1
-  (JS) / -1 (floored, same), `-5.5 % 2` gives -1.5 (JS) / 0.5
+  gives -2 (JS) / 1 (Python semantics, floored), `5 % -3` gives 2
+  (JS) / -1 (floored), `-5.5 % 2` gives -1.5 (JS) / 0.5
   (floored).
 - Numbers print like JS numbers now. `__iroh_jsnum(double)` in C++
   and `__iroh_jsnum(v)` in Python implement ECMAScript
