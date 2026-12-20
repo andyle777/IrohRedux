@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-924%20of%20924%20passing-brightgreen.svg?style=flat-square" alt="924 of 924 tests passing" />
+  <img src="https://img.shields.io/badge/tests-1012%20of%201012%20passing-brightgreen.svg?style=flat-square" alt="1012 of 1012 tests passing" />
 </p>
 
 <p align="center">
@@ -45,24 +45,29 @@ The core idea is Felix Maier's.
 ## Download — 1.1.1 (patched)
 
 Current release: **1.1.1**, patched in place — no new version, no
-new tag. The patched build fixes the defects listed in the
-compatibility table below, including the Android APK that could not
-start on Android 10+.
+new tag. The assets below are the 20 Dec 2026 rebuild: desktop
+binaries and the AI bundle built from `master`, and a fixed APK
+(its bundled libraries renamed to the `.so` form Android's
+installer actually extracts — the previous build's versioned
+library names were skipped, so the app could not start). The
+patched build fixes the defects listed in the compatibility
+table below, including the Android APK that could not start on
+Android 10+.
 
 Direct links to the
 [v1.1.1 release](https://github.com/andyle777/IrohRedux/releases/tag/v1.1.1):
 
-- [iroh-1.1.1-linux](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-linux) — Linux (x86-64). 49,079,963 bytes — SHA-256 `04ac06427e4a16cac60d742c62c3cec07288ba2faf11e06f212c6ec0b61d18e7`
-- [iroh-1.1.1-macos](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos) — macOS (Intel). 54,066,771 bytes — SHA-256 `9a6a314ecb12369e785876c359b18742d1eb152379d76ff49b3aac411b398c05`
-- [iroh-1.1.1-macos-arm64](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos-arm64) — macOS (Apple Silicon). 48,139,877 bytes — SHA-256 `0060fcbb4c24402288f4019ba57e87cfcf8b521b1db6297701526114d5e43712`
-- [iroh-1.1.1-win.exe](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-win.exe) — Windows (x86-64). 40,450,537 bytes — SHA-256 `a1230116a7d1561a7df9b38245d0136663e668bbe2047743f70428f7bf5ca08a`
-- [iroh-1.1.1.apk](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1.apk) — Android, versionCode 112. 99,482,284 bytes — SHA-256 `aae9fe4fe636d6d656ad62d3230c5cdc4c01c922a534daec1bdf1c3ed6724328`
-- [iroh-1.1.1-ai-bundle.zip](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-ai-bundle.zip) — AI bundle: Python client, docs as plain text, JSON schemas and samples, per-file hash manifest. 145,480 bytes — SHA-256 `fb027e31532c498137170a4b1e3587fab121814f644be38af2017502506271d9`
+- [iroh-1.1.1-linux](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-linux) — Linux (x86-64). 55,545,678 bytes — SHA-256 `1035fcf0fb510f11374d58fcf69b7921badf313847412708f3d21fa3c84abd7e`
+- [iroh-1.1.1-macos](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos) — macOS (Intel). 60,532,758 bytes — SHA-256 `deb5c67e171c2313a0e5f177d9730582b0e2089dd1685c697e5fba24ff59b997`
+- [iroh-1.1.1-macos-arm64](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-macos-arm64) — macOS (Apple Silicon). 54,237,901 bytes — SHA-256 `046eb01fa3b5e760fa22c4d1937087e59d3512d75225daa0e5877f3c236d3084`
+- [iroh-1.1.1-win.exe](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-win.exe) — Windows (x86-64). 46,916,451 bytes — SHA-256 `edfdff6d31687d26526fbb574ed8c3576399004dd6f4f036c135d9c05470d6bd`
+- [iroh-1.1.1.apk](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1.apk) — Android, versionCode 114. 104,413,873 bytes — SHA-256 `720acbb8be1883b837da4dd902a71e526e196c306f02124cb5074c258a8dc598`
+- [iroh-1.1.1-ai-bundle.zip](https://github.com/andyle777/IrohRedux/releases/download/v1.1.1/iroh-1.1.1-ai-bundle.zip) — AI bundle: Python client, docs as plain text, JSON schemas and samples, per-file hash manifest. 243,122 bytes — SHA-256 `7d3ed1028f704244b2d8b25136c9d314633ed9ccc5a30772b7c7b1ac467fcbe4`
 
 The release page also carries
 `iroh-1.1.1-amended-ai-bundle.zip`, an AI bundle rebuilt from a
 later amended master (22 Nov 2026). Everything else on the release
-is the patched build above.
+is the 20 Dec 2026 rebuild above.
 
 Older releases (1.1.0, 1.0.1) are on the
 [Releases page](https://github.com/andyle777/IrohRedux/releases).
@@ -89,7 +94,7 @@ cd IrohRedux
 npm install
 npm run dist        # builds dist/iroh-node.js, dist/iroh-node.es.mjs, dist/iroh-browser.js
 npm run build:catalog # builds the offline SQLite reference catalog
-npm test            # 924 tests: 630 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC (all passing)
+npm test            # 1012 tests: 718 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC (all passing)
 ```
 
 The Python client installs with `pip install -e python/`. The C++
@@ -278,6 +283,21 @@ Honest limits, in one place.
 Newest first. Hashes for the current release are in the Download
 section above; older hashes live on the release pages.
 
+- **20 Dec 2026 — the backport campaign and the release
+  refresh.** Everything on `master` was carried back into all
+  three release lines: Amendments A1–A13, the entire C++ port,
+  the Python tracer class-body fix, the 15 Dec defect campaign,
+  the 16 Dec translator sweep with CommonJS tracing, and
+  IrohScript math-builtin parity. Each line was verified green
+  in CI at 0 failures: 1.0.1-patch at 994 tests, 1.1.0-patch at
+  999, 1.1.1-patch at 1,002. The tags moved to the patch tips,
+  so the master fixes the 15 Dec entry below described as
+  master-only are in the release lines now too. The release
+  binaries were rebuilt from `master` (1,012 tests, 0 failures)
+  and the APK rebuilt once more with its bundled libraries
+  renamed to `.so` form (versionCode 114) after the first
+  rebuild failed to start on a device; the fixed APK is
+  confirmed working on-device.
 - **Master (15 Dec 2026) — the analyze port and the defect
   campaign.** Two landings. The C++ analyze engine port: the
   `analyze()` findings engine runs natively, and the Python
@@ -343,12 +363,13 @@ Development continues on `master` under the same 1.1.1 version
 label: the five-language translator port was completed there
 (9 Dec 2026), CI was fixed (10 Dec 2026), the Python
 tracer's class-body name-mangling bug was fixed (11 Dec 2026),
-the C++ analyze engine was ported, and the defect campaign
-landed (15 Dec 2026). Master is verified at 924 tests
-(630 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC;
-924 passing, 0 failures), last full run 15 Dec 2026. The
-release binaries above are built from the 1.1.1 patched tree, not
-from master; each binary reports its own engine dist hash via
+the C++ analyze engine was ported, the defect campaign
+landed (15 Dec 2026), and the translator sweep with CommonJS
+tracing landed (16 Dec 2026). Master is verified at 1,012 tests
+(718 Node + 33 Python + 9 C++ + 252 IrohScript/BASIC;
+1,012 passing, 0 failures), last full run 20 Dec 2026. The
+release binaries above are built from `master` (the 20 Dec 2026
+rebuild); each binary reports its own engine dist hash via
 `iroh --version`.
 
 ## Compatibility table
@@ -356,10 +377,11 @@ from master; each binary reports its own engine dist hash via
 Dated 20 Nov 2026. "Present" means the defect is in that
 generation as shipped; "patched" means fixed in the 1.1.1 patched
 rebuild (same version). The machine-readable form is
-`generations.json` in this repo. The table covers release
-generations only: the 15 Dec 2026 master fixes (see Releases)
-are in no release generation and are not reflected here or in
-`generations.json`.
+`generations.json` in this repo. The table covers the release
+generations as originally shipped: the 20 Dec 2026 backports
+(see Releases) carried the later master fixes into all three
+release lines, which this table and `generations.json` predate
+and do not reflect.
 
 | Defect | 1.0.1 | 1.1.0 | 1.1.1 | 1.1.1 patched |
 |---|---|---|---|---|
@@ -419,12 +441,12 @@ fact here disagrees with a prose paragraph above, this section wins
 - Engine: IrohRedux 1.1.1. The version label has not moved since
   20 Nov 2026; three builds carry it, and they are not the same
   code. Check the dist hash before assuming which one you hold.
-  - Release binaries (patched build): engine dist `iroh-node.js`
-    SHA-256 prefix `3650052798f7`, as the binary itself reports
-    via `iroh --version`.
-  - Source on `master` (commit be37989a): `dist/iroh-node.js`
+  - Release binaries (20 Dec 2026 rebuild, from `master`):
+    engine dist `iroh-node.js` SHA-256 prefix `a588fe244fcb`,
+    as the binary itself reports via `iroh --version`.
+  - Source on `master` (commit a339019): `dist/iroh-node.js`
     SHA-256
-    `1d7323eb411e4be0416d6a298758072e35f6fd3757008b240300fa461b9e2c13`.
+    `a588fe244fcb4f04e99649f1108d45e00b612ea72d59f76eadb9201bb25d1c50`.
 - The dist is self-contained: the parser and codegen dependencies
   (acorn, acorn-walk, astring) are bundled in, not `require`d at
   runtime. A fresh source checkout runs the CLI with no npm install,
@@ -435,11 +457,12 @@ fact here disagrees with a prose paragraph above, this section wins
   Node 18.5.0; on npm it is the local node.
 - `iroh doctor` prints the dist hashes, the toolchains, the last
   test run, and the leg capabilities.
-- Test counts: master, 924 total (630 Node + 33 Python + 9 C++ +
-  252 IrohScript/BASIC), 924 passing with 0 failures,
-  last full run 15 Dec 2026 on the merged tree (commit be37989a). The 1.1.1 patched tree was verified
-  at 822 tests (544 Node + 25 Python + 9 C++ + 244
-  IrohScript/BASIC).
+- Test counts: master, 1,012 total (718 Node + 33 Python +
+  9 C++ + 252 IrohScript/BASIC), 1,012 passing with 0 failures,
+  last full run 20 Dec 2026 (commit a339019). The 1.1.1 release
+  line — the tree the v1.1.1 tag points at — was verified at
+  1,002 tests (708 Node + 33 Python + 9 C++ + 252
+  IrohScript/BASIC), CI green 20 Dec 2026.
 
 ## Legs and artifacts
 
@@ -460,8 +483,10 @@ on the machine (`python3` on PATH, `g++` on PATH).
   macOS executables are verified structurally only; the Linux
   executable is run-verified.
 - APK: arm64 only, debug-signed, minSdk 24, targetSdk 34,
-  versionCode 112. Node runs from `nativeLibraryDir` as
-  `libnode.so` (bundled Node v26.13.1, from the Termux build).
+  versionCode 114. Node runs from `nativeLibraryDir` as
+  `libnode.so` (bundled Node v26.13.1, from the Termux build);
+  the bundled libraries are renamed to `.so` form so Android's
+  installer extracts them.
 - Works offline — no network required. No artifact phones home,
   checks for updates, or downloads at first run. The APK manifest
   requests no permissions. Online availability changes nothing:
