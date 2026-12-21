@@ -33,16 +33,27 @@ Ready — Node v26.13.1 · IrohRedux 1.1.1 · JS legs only (no python3 on Androi
 On a laptop (or any box) for testing:
 
 ```
-iroh serve [--port 8471] [--host 0.0.0.0] [--token T] [--timeout-ms 120000]
+iroh serve [--port 8471] [--host 127.0.0.1] [--token T] [--timeout-ms 120000]
 ```
 
 - `--port` — default **8471**, override with `--port N`.
 - `--host` — default `127.0.0.1`; explicitly select `0.0.0.0` with a strong token (every local interface, so a laptop
   on the same Wi-Fi reaches it). `--host 127.0.0.1` is loopback-only.
 - `--token` — when set, every executing route and every node route
-  requires the header `x-iroh-token: <token>` (401 without it).
-  `/health` and `/capabilities` stay open. Without a token there is
-  no auth, and the local network is the whole security model.
+  requires the header `x-iroh-token: <token>` (401 without it; the
+  comparison is timing-safe). `/health` and `/capabilities` stay
+  open. Without a token the server binds loopback only, prints a
+  startup warning, and any local process or local user can execute
+  without auth — a token is recommended even on loopback.
+- Browser drive-by guard — every state-changing request
+  (POST/PUT/DELETE/PATCH) carrying an `Origin` header is refused
+  (403) unless the Origin is the server's own host or a loopback
+  spelling of it on the same port, and every state-changing
+  request must send `Content-Type: application/json` (415
+  otherwise). Non-browser clients (curl, the node client) send no
+  Origin and are unaffected. This stops a web page in a local
+  browser from firing a form/simple request at the server; it
+  does not authenticate local processes (see `--token`).
 - `--timeout-ms` — how long a request waits for a delegated job
   (default 120000). The CLI itself has no timeout; the server must
   impose one or an HTTP request could hang forever.
@@ -220,8 +231,8 @@ it at once if it is already polling).
 | Setting | Default | Override |
 | ------- | ------- | -------- |
 | Port | 8471 | `--port N` |
-| Host | 0.0.0.0 | `--host H` |
-| Token | none (local network is the security model) | `--token T` |
+| Host | 127.0.0.1 (loopback only) | `--host H` (non-loopback requires a token of at least 32 characters) |
+| Token | none — loopback only, a startup warning is printed, and any local process or local user can execute without auth; a token is recommended even on loopback | `--token T` |
 | Request / job timeout | 120 s | `--timeout-ms N` |
 | Long-poll hold | 25 s | server option `longPollMs` |
 | Node pruned after | 30 s without a poll | server option `nodeTimeoutMs` |

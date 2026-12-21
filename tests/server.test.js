@@ -54,6 +54,38 @@ function request(port, method, pathname, body, token) {
   });
 }
 
+// Raw request with caller-controlled headers — the request()
+// helper above always sends Content-Type: application/json and
+// never an Origin, which is exactly the shape the drive-by guard
+// must NOT be tested with. This one sends only what it is told.
+function rawRequest(port, method, pathname, opts) {
+  opts = opts || {};
+  return new Promise((resolve, reject) => {
+    let payload = opts.body === undefined ? null : opts.body;
+    let headers = {};
+    if (opts.contentType) headers["Content-Type"] = opts.contentType;
+    if (opts.origin) headers["Origin"] = opts.origin;
+    if (opts.token) headers["x-iroh-token"] = opts.token;
+    if (payload !== null) headers["Content-Length"] = Buffer.byteLength(payload);
+    let req = http.request(
+      { host: "127.0.0.1", port: port, path: pathname, method: method, headers: headers },
+      (res) => {
+        let chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let text = Buffer.concat(chunks).toString("utf8");
+          let parsed = null;
+          try { parsed = text ? JSON.parse(text) : {}; } catch (e) { parsed = null; }
+          resolve({ status: res.statusCode, body: parsed, text: text });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
 async function waitFor(predicate, timeoutMs, what) {
   let deadline = Date.now() + (timeoutMs || 10000);
   for (;;) {
@@ -276,6 +308,88 @@ test("server: --token requires x-iroh-token on executing routes, /health stays o
   assert.equal(withToken.body.result, 1);
   let health = await request(handle.port, "GET", "/health");
   assert.equal(health.status, 200);
+});
+
+// Scan rows 3 + 10 (22 Dec 2026): the browser drive-by guard.
+// A web page in a local browser fires cross-origin requests with
+// an Origin header and — for a "simple request" — a non-JSON
+// content type whose body the old readBody parsed as JSON anyway.
+// Both shapes must now be refused BEFORE execution, while the
+// legitimate clients keep working: curl / the node client send
+// no Origin and Content-Type: application/json.
+test("server: drive-by guard refuses cross-origin and non-JSON posts, legitimate clients unaffected", async (t) => {
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  t.after(() => handle.close());
+  let body = JSON.stringify({ language: "javascript", code: "1 + 1;" });
+  // Cross-origin Origin, JSON content type: refused 403.
+  let crossJson = await rawRequest(handle.port, "POST", "/trace", { origin: "http://evil.example.com", contentType: "application/json", body: body });
+  assert.equal(crossJson.status, 403, JSON.stringify(crossJson.body).slice(0, 200));
+  assert.match(crossJson.body.error.message, /cross-origin/);
+  // The drive-by shape itself: cross-origin Origin + text/plain
+  // simple request. Refused (Origin check fires first: 403).
+  let driveBy = await rawRequest(handle.port, "POST", "/trace", { origin: "http://evil.example.com", contentType: "text/plain", body: body });
+  assert.equal(driveBy.status, 403);
+  // A sandboxed page sends Origin: null — also refused.
+  let nullOrigin = await rawRequest(handle.port, "POST", "/trace", { origin: "null", contentType: "text/plain", body: body });
+  assert.equal(nullOrigin.status, 403);
+  // Non-JSON content type with no Origin: refused 415 before the
+  // body is read as JSON.
+  let wrongType = await rawRequest(handle.port, "POST", "/trace", { contentType: "text/plain", body: body });
+  assert.equal(wrongType.status, 415, JSON.stringify(wrongType.body).slice(0, 200));
+  assert.match(wrongType.body.error.message, /Content-Type must be application\/json/);
+  // A form-encoded post (the other simple-request shape): 415.
+  let form = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/x-www-form-urlencoded", body: "language=javascript&code=1" });
+  assert.equal(form.status, 415);
+  // Missing Content-Type entirely: 415.
+  let noType = await rawRequest(handle.port, "POST", "/trace", { body: body });
+  assert.equal(noType.status, 415);
+  // The guard covers every state-changing route, not just /trace:
+  // node registration with a cross-origin Origin is refused too.
+  let crossNodes = await rawRequest(handle.port, "POST", "/nodes", { origin: "http://evil.example.com", contentType: "application/json", body: JSON.stringify({ id: "x", legs: [] }) });
+  assert.equal(crossNodes.status, 403);
+  // Legitimate non-browser client: no Origin + JSON succeeds.
+  let legit = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/json", body: body });
+  assert.equal(legit.status, 200, JSON.stringify(legit.body).slice(0, 200));
+  assert.equal(legit.body.result, 2);
+  // JSON with a charset parameter is still JSON.
+  let charset = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/json; charset=utf-8", body: body });
+  assert.equal(charset.status, 200);
+  // Same-origin Origin (the server's own host:port): succeeds.
+  let sameOrigin = await rawRequest(handle.port, "POST", "/trace", { origin: "http://127.0.0.1:" + handle.port, contentType: "application/json", body: body });
+  assert.equal(sameOrigin.status, 200, JSON.stringify(sameOrigin.body).slice(0, 200));
+  assert.equal(sameOrigin.body.result, 2);
+  // Loopback spelling swap (localhost Origin, 127.0.0.1 Host,
+  // same port): succeeds.
+  let localhostOrigin = await rawRequest(handle.port, "POST", "/trace", { origin: "http://localhost:" + handle.port, contentType: "application/json", body: body });
+  assert.equal(localhostOrigin.status, 200);
+  // A loopback Origin on the WRONG port is not this server: 403.
+  let wrongPort = await rawRequest(handle.port, "POST", "/trace", { origin: "http://127.0.0.1:9", contentType: "application/json", body: body });
+  assert.equal(wrongPort.status, 403);
+  // GET routes are not gated by the guard: /health stays open
+  // even with a cross-origin Origin attached.
+  let health = await rawRequest(handle.port, "GET", "/health", { origin: "http://evil.example.com" });
+  assert.equal(health.status, 200);
+});
+
+test("server: drive-by guard composes with token mode — token behaviour unchanged", async (t) => {
+  let token = "t".repeat(32);
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: token });
+  t.after(() => handle.close());
+  let body = JSON.stringify({ language: "javascript", code: "1 + 1;" });
+  // Valid token + no Origin + JSON: still 200 (the node client's
+  // shape when a token is configured).
+  let ok = await rawRequest(handle.port, "POST", "/trace", { token: token, contentType: "application/json", body: body });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.result, 2);
+  // Missing token: still 401, exactly as before the guard.
+  let noTok = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/json", body: body });
+  assert.equal(noTok.status, 401);
+  // Valid token does NOT rescue a cross-origin request: 403.
+  let cross = await rawRequest(handle.port, "POST", "/trace", { token: token, origin: "http://evil.example.com", contentType: "application/json", body: body });
+  assert.equal(cross.status, 403);
+  // Valid token does NOT rescue a non-JSON content type: 415.
+  let wrongType = await rawRequest(handle.port, "POST", "/trace", { token: token, contentType: "text/plain", body: body });
+  assert.equal(wrongType.status, 415);
 });
 
 test("server: bad input is a 400, unknown routes are 404", async (t) => {
