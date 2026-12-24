@@ -1,0 +1,12 @@
+CASE1 flood: elapsed=30052ms timedOut=true exit=-1 outputLen=200034
+CASE2 spin: elapsed=30008ms timedOut=true exit=-1 outputLen=0
+CASE3 exit3: elapsed=90ms timedOut=false exit=3 outputLen=0
+CASE4 instant-flood: elapsed=103ms timedOut=false exit=0 outputLen=200034
+CASE5 T7a detached-child parent-exits: elapsed=32003ms timedOut=true exit=-1 outputLen=15
+CASE6 T7b hanging-parent: elapsed=30006ms timedOut=true exit=-1 outputLen=0
+CASE6 T7b grandchild pid=6712 aliveAfterKill=true (EXPECTED alive=true: tree kill does not exist on Android; named residual)
+CASE7 FixA liveReaderThreads@1s=2 (guard bound = 1)
+CASE7 FixA bothReturned=true serializedGapMs=32001 totalMs=64005 r0.timedOut=true r1.timedOut=true
+HARNESS DONE
+T7a-true: elapsed=2129ms timedOut=false exit=0 output=[parent-exiting]
+T7A DONE
