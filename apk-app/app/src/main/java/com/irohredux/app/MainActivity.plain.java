@@ -11,8 +11,11 @@ import android.widget.EditText;
 import android.widget.TextView;
 
 
+import java.lang.reflect.Field;
+
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,7 +23,11 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -76,12 +83,15 @@ public class MainActivity extends Activity {
     // detached-grandchild runs cannot accumulate parked reader
     // threads and 200k capture buffers without limit; a second
     // run waits on this guard until the first finishes. Named
-    // residual that remains: a finished run's reader thread can
-    // still stay parked until the last writer on its pipe exits
-    // (closing the stream does not wake a blocked pipe read on
-    // the desktop JVM, and ART is untested); it is a daemon
-    // holding only its capped buffer, and the guard bounds LIVE
-    // runs to one.
+    // residual that remains: on the TIMEOUT path the tree
+    // kill (see killProcessTree) now kills the pipe's writers,
+    // so the reader sees EOF and frees itself. On a NORMAL exit
+    // with a detached child still holding the pipe, the writers
+    // cannot be walked — the parent is dead and its children
+    // have been reparented away — so that run's reader can
+    // still stay parked until the last writer exits on its own;
+    // it is a daemon holding only its capped buffer, and the
+    // guard bounds LIVE runs to one.
     private static final Semaphore RUN_GUARD = new Semaphore(1);
 
     private static final String[] EXAMPLES = {
@@ -358,7 +368,11 @@ public class MainActivity extends Activity {
      *
      * Residual fix A (25 Dec): runs are serialized through
      * RUN_GUARD (see the field's comment) — this method is the
-     * guard; the work happens in runBoundedGuarded. */
+     * guard; the work happens in runBoundedGuarded.
+     *
+     * Tree kill (25 Dec): the timeout path walks /proc and
+     * kills the run's whole process tree before the reader is
+     * stopped — see killProcessTree. */
     private RunResult runBounded(Process p) throws InterruptedException {
         RUN_GUARD.acquire();
         try {
@@ -369,6 +383,7 @@ public class MainActivity extends Activity {
     }
 
     private RunResult runBoundedGuarded(Process p) throws InterruptedException {
+        final Map<Integer, Long> beforeSnapshot = snapshotDescendants();
         final StringBuilder captured = new StringBuilder();
         final InputStream merged = p.getInputStream();
         Thread reader = new Thread(() -> {
@@ -383,7 +398,7 @@ public class MainActivity extends Activity {
         reader.start();
         RunResult r = new RunResult();
         if (!p.waitFor(RUN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            killProcess(p);
+            killProcessTree(p, beforeSnapshot);
             r.timedOut = true;
             // Short grace for the reader to drain what the dying
             // process left in the pipe; then move on regardless.
@@ -415,6 +430,282 @@ public class MainActivity extends Activity {
         reader.interrupt();
     }
 
+    private static final int TREE_KILL_PASSES = 3;
+    private static final long TREE_KILL_PASS_PAUSE_MS = 50;
+
+    /** Tree kill (25 Dec, Andy's order; Aether's design and her
+     * closure criteria): on the timeout path, kill the run's
+     * WHOLE process tree, not just the node pid — so the last
+     * writer on the merged pipe dies, the pipe reaches EOF, and
+     * the reader thread that fix 1 could only park actually
+     * frees itself. Replaces the plain killProcess call on this
+     * path; killProcess remains as the floor when anything here
+     * fails.
+     *
+     * How: java.lang.Process offers no pid on Android (see the
+     * ProcessHandle history on killProcess below), so the root
+     * pid comes from reflection on the implementation's `pid`
+     * field (reflectedPid), and the tree is walked in /proc:
+     * one scan builds the pid -> {ppid, starttime} map, the
+     * descendant set is computed from that single snapshot, and
+     * victims are killed deepest-first. The root is NOT killed
+     * until the final pass: it is the anchor the walk hangs
+     * from, and a parent that dies early reparents its children
+     * (to init), making them unwalkable. Because a program can
+     * fork DURING the kill — a fork that lands between the scan
+     * and the kill of its parent escapes that pass — the walk
+     * repeats for TREE_KILL_PASSES passes, re-scanning each
+     * time, so forks born in an earlier pass are caught by the
+     * next. Named residual: a fork born during the FINAL pass,
+     * in the window after its parent was scanned but before it
+     * was killed, can still escape; if it holds the merged pipe
+     * the reader stays parked until it exits (daemon, capped
+     * buffer, live runs bounded by RUN_GUARD — the pre-tree-kill
+     * residual, narrowed to that window, not eliminated).
+     *
+     * If reflection yields no pid, the fallback anchors on the
+     * app itself: descendants of the app that were not in the
+     * snapshot taken when this run started (beforeSnapshot)
+     * belong to this run — runs are serialized by RUN_GUARD,
+     * and the app's only other child, the local server, predates
+     * the run and is in the snapshot. The fallback's own named
+     * weakness: a child of the app spawned by anything else
+     * during the run window would look like part of the run;
+     * in this app nothing else spawns children during a run.
+     * (In the fallback the run's root is likewise kept alive
+     * until the final pass: it is a direct child of the app,
+     * and its early death would reparent its children out of
+     * the app's tree too.)
+     *
+     * Every victim's starttime is re-read immediately before
+     * its kill: if the pid was recycled by an unrelated process
+     * since the scan, the starttime differs and the pid is
+     * skipped — a pid is never killed on scan data alone. The
+     * app's own pid and pid <= 1 are never killed. The whole
+     * attempt is wrapped in catch (Throwable): reflection
+     * denied by hidden-API policy, /proc unreadable, races
+     * with dying pids — any of it degrades to the plain
+     * killProcess below, never to a crash. (Catching Throwable
+     * rather than Exception is deliberate: the crash this
+     * design replaces was an Error escaping a catch
+     * (Exception).)
+     *
+     * /proc visibility: an app can read /proc entries for its
+     * own process tree; other apps' processes may be hidden.
+     * Our targets are our own descendants — the favourable
+     * case — but the definitive proof is a device row, still
+     * open; everything claimed here is desktop-harness evidence
+     * until then. */
+    private void killProcessTree(Process p, Map<Integer, Long> beforeSnapshot) {
+        try {
+            int myPid = android.os.Process.myPid();
+            int rootPid = reflectedPid(p);
+            for (int pass = 0; pass < TREE_KILL_PASSES; pass++) {
+                boolean lastPass = pass == TREE_KILL_PASSES - 1;
+                Map<Integer, long[]> scan = scanProc();
+                // Victims as {pid, depth, starttime}.
+                List<long[]> victims = new ArrayList<>();
+                if (rootPid > 0 && scan.containsKey(rootPid)) {
+                    for (int[] v : descendantsOf(scan, rootPid)) {
+                        victims.add(new long[]{v[0], v[1], scan.get(v[0])[1]});
+                    }
+                    if (lastPass) {
+                        victims.add(new long[]{rootPid, 0, scan.get(rootPid)[1]});
+                    }
+                } else if (rootPid <= 0) {
+                    // Fallback: diff the app's descendants
+                    // against the run-start snapshot.
+                    for (int[] v : descendantsOf(scan, myPid)) {
+                        int pid = v[0];
+                        long start = scan.get(pid)[1];
+                        Long was = beforeSnapshot.get(pid);
+                        if (was != null && was.longValue() == start) continue;
+                        if (!lastPass && scan.get(pid)[0] == myPid) continue;
+                        victims.add(new long[]{pid, v[1], start});
+                    }
+                }
+                // rootPid > 0 but the root is already gone: its
+                // children were reparented and are unwalkable
+                // from here; nothing this pass can find.
+                if (victims.isEmpty()) break;
+                killDeepestFirst(victims, myPid);
+                if (!lastPass) {
+                    try {
+                        Thread.sleep(TREE_KILL_PASS_PAUSE_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Best-effort by design: degrade to the plain kill.
+        }
+        killProcess(p);
+    }
+
+    /** Kills {pid, depth, starttime} victims deepest-first,
+     * re-verifying each pid's starttime against the scan
+     * immediately before killing it (a recycled pid has a
+     * different starttime and is skipped). Never kills the
+     * app's own pid or pid <= 1. */
+    private static void killDeepestFirst(List<long[]> victims, int myPid) {
+        int maxDepth = 0;
+        for (long[] v : victims) {
+            if (v[1] > maxDepth) maxDepth = (int) v[1];
+        }
+        for (int d = maxDepth; d >= 0; d--) {
+            for (long[] v : victims) {
+                if (v[1] != d) continue;
+                int pid = (int) v[0];
+                if (pid <= 1 || pid == myPid) continue;
+                long[] now = readProcStat(pid);
+                if (now == null || now[1] != v[2]) continue;
+                android.os.Process.killProcess(pid);
+            }
+        }
+    }
+
+    /** One /proc scan: pid -> {ppid, starttime} for every
+     * process visible to the app. Processes that vanish
+     * mid-scan are simply absent. */
+    private static Map<Integer, long[]> scanProc() {
+        Map<Integer, long[]> out = new HashMap<>();
+        File[] dirs = new File("/proc").listFiles();
+        if (dirs == null) return out;
+        for (File d : dirs) {
+            String name = d.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            int pid;
+            try {
+                pid = Integer.parseInt(name);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            long[] st = readProcStat(pid);
+            if (st != null) out.put(pid, st);
+        }
+        return out;
+    }
+
+    /** Reads /proc/<pid>/stat and returns {ppid, starttime},
+     * or null if the process is gone. comm (field 2) can
+     * contain spaces and parentheses, so fields are counted
+     * from the LAST ')': the remainder starts at field 3
+     * (state), ppid is the field after it, starttime is
+     * field 22. */
+    private static long[] readProcStat(int pid) {
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream("/proc/" + pid + "/stat"),
+                    StandardCharsets.UTF_8));
+            String line = r.readLine();
+            if (line == null) return null;
+            int close = line.lastIndexOf(')');
+            if (close < 0) return null;
+            String[] f = line.substring(close + 2).split(" ");
+            // f[0] = field 3 (state), f[1] = field 4 (ppid),
+            // f[19] = field 22 (starttime).
+            if (f.length < 20) return null;
+            return new long[]{Long.parseLong(f[1]), Long.parseLong(f[19])};
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (r != null) {
+                try {
+                    r.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    /** All descendants of root in the scan, as {pid, depth}
+     * pairs (depth 1 = direct child). The descendant set is
+     * computed from ONE snapshot, taken before anything is
+     * killed: the moment a parent dies, its children are
+     * reparented and the chain back to the root is gone. */
+    private static List<int[]> descendantsOf(Map<Integer, long[]> scan, int root) {
+        Map<Integer, List<Integer>> children = new HashMap<>();
+        for (Map.Entry<Integer, long[]> e : scan.entrySet()) {
+            int ppid = (int) e.getValue()[0];
+            List<Integer> kids = children.get(ppid);
+            if (kids == null) {
+                kids = new ArrayList<>();
+                children.put(ppid, kids);
+            }
+            kids.add(e.getKey());
+        }
+        List<int[]> out = new ArrayList<>();
+        Set<Integer> seen = new HashSet<>();
+        List<Integer> frontier = new ArrayList<>();
+        frontier.add(root);
+        seen.add(root);
+        int depth = 0;
+        while (!frontier.isEmpty()) {
+            depth++;
+            List<Integer> next = new ArrayList<>();
+            for (int parent : frontier) {
+                List<Integer> kids = children.get(parent);
+                if (kids == null) continue;
+                for (int kid : kids) {
+                    if (!seen.add(kid)) continue;
+                    out.add(new int[]{kid, depth});
+                    next.add(kid);
+                }
+            }
+            frontier = next;
+        }
+        return out;
+    }
+
+    /** The app's current descendant set, pid -> starttime,
+     * snapshotted when a run starts; the tree kill's fallback
+     * diffs against this (see killProcessTree). Empty on any
+     * failure — the fallback then treats every descendant as
+     * new, which is one reason the reflected-pid path is
+     * primary. */
+    private static Map<Integer, Long> snapshotDescendants() {
+        Map<Integer, Long> out = new HashMap<>();
+        try {
+            Map<Integer, long[]> scan = scanProc();
+            int myPid = android.os.Process.myPid();
+            for (int[] v : descendantsOf(scan, myPid)) {
+                out.put(v[0], scan.get(v[0])[1]);
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    /** The OS pid of a ProcessBuilder child, or -1 if it
+     * cannot be had. java.lang.Process has no pid() on
+     * Android (see the ProcessHandle history on killProcess
+     * below), so this reads the `pid` field that libcore's
+     * UNIXProcess implementation carries, walking the class
+     * hierarchy. This is reflection into a non-SDK class:
+     * hidden-API policy may deny it on some Android versions,
+     * and the field may not exist on others. Every failure
+     * returns -1 and the caller falls back — this must never
+     * throw. */
+    private static int reflectedPid(Process p) {
+        try {
+            Class<?> c = p.getClass();
+            while (c != null) {
+                try {
+                    Field f = c.getDeclaredField("pid");
+                    f.setAccessible(true);
+                    return f.getInt(p);
+                } catch (NoSuchFieldException e) {
+                    c = c.getSuperclass();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
     /** Kills p on the timeout path. destroyForcibly() kills only
      * the node pid itself; any children the program spawned
      * survive the timeout — a known residual limit, stated rather
@@ -437,8 +728,10 @@ public class MainActivity extends Activity {
      * old catch (Exception) would NOT have caught — the first
      * time a program timed out on API 26+, crashing the run
      * instead of killing anything. The branch is removed: there
-     * is no API level to gate it on. A real tree kill on Android
-     * would need a /proc walk, which is a separate change.
+     * is no API level to gate it on. The /proc-walk tree kill
+     * that replaces it landed 25 Dec as the separate change
+     * above (killProcessTree); this plain kill remains as its
+     * floor and for the cases the walk cannot reach.
      * (Process groups are not an option either: the child shares
      * the app's own process group, so a group kill would kill
      * the app.) */

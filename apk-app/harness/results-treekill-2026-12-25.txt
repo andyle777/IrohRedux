@@ -1,0 +1,44 @@
+Tree-kill harness results — 25 Dec 2026
+TreeKillDriver + verbatim-extracted runBounded machinery (TreeKillExtract from patched MainActivity.java; OldExtract = pre-tree-kill control).
+android/os/Process.java is a desktop shim (myPid via /proc/self/stat, killProcess via /bin/kill -9) — harness only, not app code.
+PRIMARY run: java --add-opens java.base/java.lang=ALL-UNNAMED (reflection path available, as designed for libcore).
+FALLBACK run: plain java (reflection denied -> reflectedPid=-1 -> /proc-diff fallback engages).
+
+===== PRIMARY (reflection) =====
+MODE=full
+DIAG reflectedPid=10058 (process is dead; field read is on the object) actualPrintedPid=10058
+DIAG2 reflectedPidOnLive=10067
+BASELINE readerThreads=0
+CASE A-OLD: elapsed=32763ms timedOut=true grandchildPid=10084 grandchildAlive=true readerThreadsAfter=1 (baseline=0) EXPECTED grandchildAlive=true, readers=baseline+1 (parked)
+CASE A-OLD cleanup: readerThreadsAfterGrandchildKilled=0
+CASE D sleeperPid=10222 aliveBefore=true
+CASE A-NEW: elapsed=30086ms timedOut=true rootPidFromOutput=10223 grandchildPid=10232 grandchildAlive=false readerThreadsAfter=0 (baseline=0) BAR: grandchildAlive=false AND readerThreadsAfter=baseline
+CASE A-NEXT run: timedOut=false exit=0
+CASE A-NEXT: liveReaderThreads@1sIntoNextRun=1 BAR: =1 (only the next run's own reader)
+CASE D: sleeperAliveAfterTreeKill=true (must be true)
+CASE B1 flood: elapsed=30019ms timedOut=true exit=-1 outputLen=200034
+CASE B2 spin: elapsed=30013ms timedOut=true exit=-1 outputLen=0
+CASE B3 exit3: elapsed=84ms timedOut=false exit=3 outputLen=0
+CASE B4 instant-flood: elapsed=94ms timedOut=false exit=0 outputLen=200034
+CASE C1 grandchild-exits-first: elapsed=4096ms timedOut=false exit=0 outputLen=8
+CASE C2 timeout-grandchild-already-dead: elapsed=30012ms timedOut=true exit=-1 outputLen=0
+CASE F fork-storm: elapsed=30703ms timedOut=true forkedShPids=203 markerPidsAliveAfter=0 sleep61Procs baseline=0 after=0
+CASE F post-cleanup: sleep61Procs=0
+DRIVER DONE mode=full
+PRIMARY EXIT=0
+
+===== FALLBACK (proc-diff) =====
+MODE=fallback
+DIAG reflectedPid=-1 (process is dead; field read is on the object) actualPrintedPid=11185
+DIAG2 reflectedPidOnLive=-1
+BASELINE readerThreads=0
+CASE D sleeperPid=11202 aliveBefore=true
+CASE A-NEW: elapsed=30085ms timedOut=true rootPidFromOutput=11203 grandchildPid=11213 grandchildAlive=false readerThreadsAfter=0 (baseline=0) BAR: grandchildAlive=false AND readerThreadsAfter=baseline
+CASE A-NEXT run: timedOut=false exit=0
+CASE A-NEXT: liveReaderThreads@1sIntoNextRun=1 BAR: =1 (only the next run's own reader)
+CASE D: sleeperAliveAfterTreeKill=true (must be true)
+CASE C2 timeout-grandchild-already-dead: elapsed=30012ms timedOut=true exit=-1 outputLen=0
+CASE F fork-storm: elapsed=30688ms timedOut=true forkedShPids=203 markerPidsAliveAfter=0 sleep61Procs baseline=0 after=0
+CASE F post-cleanup: sleep61Procs=0
+DRIVER DONE mode=fallback
+FALLBACK EXIT=0
