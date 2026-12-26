@@ -1,3 +1,22 @@
+# IrohRedux
+
+**Andy's runtime, built on the original Iroh.** The original Iroh 0.3.0 (2018) by Felix Maier is preserved in `original-iroh/` in this repository, and the core idea is his. IrohRedux is Andy Le's extended build of it — see [Credits](#credits) below and the `LICENSE` file (MIT, copyright Felix Maier).
+
+## Status
+
+- **Declared complete by Andy on 25 December 2026.** Current head: `48080f1` on `master`.
+- **Version 1.1.1** (patched in place; see the download section below).
+- **Test suite: 1,014 tests, 0 failures** at completion. (The per-language breakdown in the run section below totals 1,012 and predates the final Android tree-kill harness additions; the historical test counts in the changelog sections are dated snapshots and are left as written.)
+- The Android app's single parseable `{"type":"listening",...}` stdout line is a fixed contract and is held byte-for-byte.
+
+## Credits
+
+- **Felix Maier** — the original Iroh and the core idea. MIT licence, see `LICENSE`.
+- **Andy Le** — IrohRedux design and build.
+- **Samus** — build, test and patch work on this edition.
+
+---
+
 ![IrohRedux — Watch your code run. Change it while it runs.](assets/banner.png)
 
 <p align="center">
@@ -7,7 +26,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-1012%20of%201012%20passing-brightgreen.svg?style=flat-square" alt="1012 of 1012 tests passing" />
+  <img src="https://img.shields.io/badge/tests-1014%20of%201014%20passing-brightgreen.svg?style=flat-square" alt="1014 of 1014 tests passing" />
 </p>
 
 <p align="center">
