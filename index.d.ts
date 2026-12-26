@@ -409,6 +409,88 @@ export interface ScanTraceOptions extends TraceOptions {
   includeEvents?: boolean;
 }
 
+// --- 1.1.1: scan diff (src/scan-diff.js) ---------------------------------
+// The validate step of the scan -> fix -> re-scan workflow: compare
+// two scan documents and report what changed, deterministically.
+
+/** One numeric evidence field that moved between paired findings. */
+export interface ScanDiffEvidenceDelta {
+  before: number;
+  after: number;
+  delta: number;
+}
+
+/** A finding present in only one of the two scans. */
+export interface ScanDiffFindingEntry {
+  /** Identity: code + the discriminator in the evidence (see findingKey). */
+  key: string;
+  code: FindingCode;
+  severity: "warning" | "info";
+  finding: AnalysisFinding;
+}
+
+/** A finding present in both scans, with what moved. */
+export interface ScanDiffPersistentEntry {
+  key: string;
+  code: FindingCode;
+  severity: "warning" | "info";
+  severityBefore: "warning" | "info";
+  /** True when any numeric evidence field or the severity moved. */
+  changed: boolean;
+  /** The numeric evidence fields that moved ({} when none did). */
+  evidenceDelta: Record<string, ScanDiffEvidenceDelta>;
+  before: AnalysisFinding;
+  after: AnalysisFinding;
+}
+
+/** A before/after/delta triple; nulls when a side has no number. */
+export interface ScanDiffValueDelta {
+  before: number | null;
+  after: number | null;
+  delta: number | null;
+}
+
+/** The scan diff document: what changed between two scans. */
+export interface ScanDiffResult {
+  /** Findings in the BEFORE scan that are gone in the AFTER scan. */
+  resolved: ScanDiffFindingEntry[];
+  /** Findings in the AFTER scan the BEFORE scan did not have. */
+  introduced: ScanDiffFindingEntry[];
+  /** Findings in both scans, each with its evidence movement. */
+  persistent: ScanDiffPersistentEntry[];
+  /** Scorecard value deltas (coverage, fidelity, overhead). */
+  scores: Record<"coverage" | "fidelity" | "overhead", ScanDiffValueDelta>;
+  summary: {
+    findings: ScanDiffValueDelta;
+    warnings: ScanDiffValueDelta;
+    infos: ScanDiffValueDelta;
+    events: ScanDiffValueDelta;
+    maxCallDepth: ScanDiffValueDelta;
+    distinctRegions: ScanDiffValueDelta;
+    neuron: { before: string | null; after: string | null };
+    language: { before: string | null; after: string | null };
+  };
+  counts: {
+    resolved: number;
+    introduced: number;
+    persistent: number;
+    changed: number;
+  };
+  /**
+   * False when either scan was truncated by the maxFindings cap:
+   * the diff then compares the capped documents, not the full
+   * traces, and `note` says so.
+   */
+  complete: boolean;
+  /** Present only when complete is false. */
+  note?: string;
+  /**
+   * One computed word from a fixed rule (warnings weigh double):
+   * "improved", "regressed", "mixed" or "unchanged".
+   */
+  verdict: "improved" | "regressed" | "mixed" | "unchanged";
+}
+
 // --- 0.9.0: live wire AI analysis mode (src/live.js) -----------------------
 
 export interface LiveAnalyzerOptions extends AnalyzeOptions {
@@ -933,6 +1015,22 @@ export interface IrohAPI {
   scanTraceAsync(code: string, options?: ScanTraceOptions): Promise<ScanResult>;
   /** Module version of scanTrace(), via traceModule(). Node only. */
   scanModule(code: string, options?: ScanTraceOptions): Promise<ScanResult>;
+
+  /**
+   * Scan diff (1.1.1): compare two scan documents — findings
+   * resolved, introduced and persistent (with the evidence that
+   * moved), score and summary deltas, and one computed verdict.
+   * Findings match by identity (see findingKey), never by position.
+   * Throws a TypeError when either argument is not a scan document.
+   */
+  diffScans(before: ScanResult, after: ScanResult): ScanDiffResult;
+  /**
+   * The identity string diffScans matches findings by: the finding
+   * code plus the discriminator in its evidence — `hash` for the
+   * loop/branch findings, `name` for DEEP_RECURSION, the joined
+   * `sequence` for REPEATED_SEQUENCE, the code alone otherwise.
+   */
+  findingKey(finding: AnalysisFinding): string;
 
   /**
    * Live wire AI analysis mode (0.9.0): analysis that runs WHILE the

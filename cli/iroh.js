@@ -314,6 +314,7 @@ function printUsage() {
     "       iroh <file.js> --synthesize --entry <fn> [--seeds '[[5]]'] [--max-runs 50]\n" +
     "       iroh capabilities [--json]\n" +
     "       iroh doctor\n" +
+    "       iroh scan-diff <before> <after>\n" +
     "       iroh --version\n" +
     "       iroh serve [--port 8471] [--host 0.0.0.0] [--token T]\n" +
     "       iroh node --server <host:port> [--token T]\n" +
@@ -323,6 +324,14 @@ function printUsage() {
     "run), the live toolchain versions, the dist hash, and the\n" +
     "capabilities, so a reader can tell whether the box can run the\n" +
     "package and whether the last run actually ran every leg.\n" +
+    "scan-diff compares two scan documents (each a bare scan JSON or\n" +
+    "CLI output containing a --scan line) and prints one scan-diff\n" +
+    "line: findings resolved, introduced and persistent (with the\n" +
+    "evidence that moved), score and summary deltas, and a computed\n" +
+    "verdict — improved, regressed, mixed or unchanged. Exit 1 when\n" +
+    "the verdict is regressed. It is the validate step of the scan,\n" +
+    "fix, re-scan workflow: diff the post-fix scan against the\n" +
+    "pre-fix baseline to prove the fix landed.\n" +
     "serve starts the local server (see SERVER.md): the phone side.\n" +
     "It serves /trace, /analyze, /scan, /translate, /capabilities\n" +
     "and /health as JSON over the local network (default port 8471,\n" +
@@ -404,6 +413,30 @@ function parseLines(text, onSkipped) {
     }
   }
   return out;
+}
+
+// Extract a scan document from file text: either the whole text is
+// one scan document (a bare JSON object with a findings array), or
+// it is CLI JSONL output and one of its lines is the --scan line
+// ({"type":"scan", ...}). Returns null when neither is present.
+function extractScanDocument(text) {
+  let trimmed = (text || "").trim();
+  if (trimmed) {
+    try {
+      let whole = JSON.parse(trimmed);
+      if (whole && Array.isArray(whole.findings)) return whole;
+    } catch (e) {
+      // Not one JSON document — fall through to the line scan.
+    }
+  }
+  let lines = parseLines(text);
+  for (let ii = 0; ii < lines.length; ++ii) {
+    if (lines[ii] && lines[ii].type === "scan" &&
+        Array.isArray(lines[ii].findings)) {
+      return lines[ii];
+    }
+  }
+  return null;
 }
 
 function inferLanguage(file) {
@@ -649,6 +682,57 @@ async function main() {
       let leg = report.legs[ii];
       process.stdout.write("  leg " + leg.leg + ": " + (leg.available ? "available" : "unavailable") + " (" + leg.why + ")\n");
     }
+    return;
+  }
+  // 1.1.1: `iroh scan-diff <before> <after>` — compare two scan
+  // documents (src/scan-diff.js) and print ONE scan-diff line: the
+  // validate step of the scan -> fix -> re-scan workflow. Each file
+  // holds either a bare scan document (JSON) or CLI output (JSONL)
+  // containing a --scan line; the scan document is extracted from
+  // either. Exit 1 when the verdict is "regressed" (the --verify
+  // precedent: a comparison that fails its gate exits 1), 2 on
+  // usage errors, 0 otherwise.
+  if (args[0] === "scan-diff") {
+    let files = args.slice(1);
+    if (files.length !== 2) {
+      process.stderr.write(
+        "iroh scan-diff needs exactly two files: <before> <after>\n");
+      printUsage();
+      process.exitCode = 2;
+      return;
+    }
+    let docs = [];
+    for (let ii = 0; ii < files.length; ++ii) {
+      let text;
+      try {
+        text = fs.readFileSync(files[ii], "utf8");
+      } catch (e) {
+        process.stderr.write("iroh scan-diff: cannot read " + files[ii] +
+          ": " + (e.message || String(e)) + "\n");
+        process.exitCode = 2;
+        return;
+      }
+      let doc = extractScanDocument(text);
+      if (doc === null) {
+        process.stderr.write("iroh scan-diff: no scan document found in " +
+          files[ii] + " (want a scan document JSON or CLI output " +
+          "containing a --scan line)\n");
+        process.exitCode = 2;
+        return;
+      }
+      docs.push(doc);
+    }
+    let diff;
+    try {
+      diff = Iroh.diffScans(docs[0], docs[1]);
+    } catch (e) {
+      process.stderr.write("iroh scan-diff: " +
+        (e.message || String(e)) + "\n");
+      process.exitCode = 2;
+      return;
+    }
+    printLine(Object.assign({ type: "scan-diff" }, diff));
+    if (diff.verdict === "regressed") process.exitCode = 1;
     return;
   }
   // Server / node (see SERVER.md): the phone is the local server,

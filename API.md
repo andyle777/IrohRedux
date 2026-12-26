@@ -179,6 +179,23 @@ traces. `scanTrace(code, options)` / `scanTraceAsync(code, options)` /
 (mirroring the analyzeTrace family; `options.analyze.source` defaults to
 the code). The CLI `--scan` flag is how Python and C++ traces reach it.
 
+``diffScans(before, after)``: Scan diff (1.1.1) — compare two scan
+documents and report what changed: findings `resolved` (in before,
+gone in after), `introduced` (new in after) and `persistent` (in
+both, each with an `evidenceDelta` of the numeric evidence fields
+that moved), the scorecard and summary deltas, and one computed
+`verdict` — `improved`, `regressed`, `mixed` or `unchanged`, from a
+fixed rule (warnings weigh double). Findings match by identity, not
+position: the code plus the discriminator in the evidence (`hash`
+for the loop/branch findings, `name` for `DEEP_RECURSION`, the
+joined `sequence` for `REPEATED_SEQUENCE`) — `findingKey(finding)`
+exposes that identity. When either scan was truncated by the
+`maxFindings` cap, `complete` is false and a `note` says so: the
+diff compares the capped documents, not the full traces. A non-scan
+argument throws a `TypeError`. This is the validate step of the
+scan → fix → re-scan workflow; the CLI `scan-diff` subcommand is
+its command-line form.
+
 ``liveAnalyzer(options)``: Live wire AI analysis mode (0.9.0) —
 analysis that runs WHILE the program runs. Returns an analyzer with
 `feed(event)` (returns the findings that fired on that event, usually
@@ -635,6 +652,11 @@ the generated text form of this file). Flags take a value with
   flood.
 - `--include-events` — embed the raw events in the scan document.
   Needs `--scan`.
+- `scan-diff <before> <after>` — subcommand: compare two scan
+  documents and print ONE `scan-diff` line (see `diffScans`).
+  Each file holds a bare scan document (JSON) or CLI output
+  containing a `--scan` line. Exit 1 when the verdict is
+  `regressed`, 2 on usage errors, 0 otherwise.
 - `--live` — stream `live-finding` lines as findings trip, then a
   final `live-summary` line. For Python/C++ the live lines print
   after the run (the native tracers buffer their events).

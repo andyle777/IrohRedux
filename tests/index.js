@@ -220,6 +220,7 @@ legs.push(
       "tests/native.test.js",
       "tests/vectors.test.js",
       "tests/scan.test.js",
+      "tests/scan-diff.test.js",
       "tests/live.test.js",
       "tests/direct.test.js",
       "tests/irohscript.test.js",

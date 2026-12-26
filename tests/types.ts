@@ -15,6 +15,7 @@ import type {
   TraceVector,
   VectorComparison,
   ScanResult,
+  ScanDiffResult,
   LiveAnalyzer,
   LiveFinding,
   LiveSnapshot,
@@ -132,6 +133,13 @@ const scanLanguage: "javascript" | "python" | "cpp" = scanned.summary.language;
 void scanLanguage;
 const truncated: number = scanned.summary.findingsTruncated;
 void truncated;
+
+// 1.1.1: scan diff — the validate step of scan -> fix -> re-scan.
+const scanDiff: ScanDiffResult = Iroh.diffScans(scanned, scanned);
+const scanVerdict: "improved" | "regressed" | "mixed" | "unchanged" = scanDiff.verdict;
+void scanVerdict;
+const scanKey: string = Iroh.findingKey(scanned.findings[0]);
+void scanKey;
 
 // 0.9.0: live wire AI analysis mode.
 const live: LiveAnalyzer = Iroh.liveAnalyzer({ language: "python" });
