@@ -316,7 +316,7 @@ function printUsage() {
     "       iroh doctor\n" +
     "       iroh scan-diff <before> <after>\n" +
     "       iroh --version\n" +
-    "       iroh serve [--port 8471] [--host 0.0.0.0] [--token T]\n" +
+    "       iroh serve [--port 8471] [--host 0.0.0.0] --token T\n" +
     "       iroh node --server <host:port> [--token T]\n" +
     "capabilities prints one row per language leg and per syntax feature:\n" +
     "available, or unavailable and why. --json prints the same as JSON.\n" +
@@ -336,11 +336,10 @@ function printUsage() {
     "It serves /trace, /analyze, /scan, /translate, /capabilities\n" +
     "and /health as JSON over the local network (default port 8471,\n" +
     "loopback only by default), runs the legs this box can run, and\n" +
-    "delegates the rest to connected nodes. Binding a non-loopback\n" +
-    "host requires --token of at least 32 characters; the token is\n" +
-    "sent as the header x-iroh-token on every executing route. On\n" +
-    "loopback without a token there is no auth: any local process\n" +
-    "can execute (see SERVER.md).\n" +
+    "delegates the rest to connected nodes. serve requires --token\n" +
+    "of at least 32 characters on every bind, loopback included;\n" +
+    "there is no tokenless mode. The token is sent as the header\n" +
+    "x-iroh-token on every executing route (see SERVER.md).\n" +
     "node connects this machine to a server as a worker (see\n" +
     "SERVER.md): the laptop side. It registers the legs this box\n" +
     "can run, long-polls for jobs, runs each leg with the local CLI,\n" +

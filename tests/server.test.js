@@ -24,6 +24,13 @@ const CLI = path.join(__dirname, "..", "cli", "iroh.js");
 const LOOP_JS = "let t = 0;\nfor (let i = 0; i < 150; i++) {\n  t += i;\n}\nt;\n";
 const PY_CODE = "x = 1\nprint(x + 1)\n";
 
+// Row 10 (27 Dec 2026): serve requires a token of at least
+// 32 characters on every bind, loopback included, so every
+// test server below starts with one and the requests that
+// need auth carry it. /health and /capabilities stay open
+// and are still exercised without the header.
+const TEST_TOKEN = "t".repeat(32);
+
 function request(port, method, pathname, body, token) {
   return new Promise((resolve, reject) => {
     let payload = body === undefined ? null : JSON.stringify(body);
@@ -131,7 +138,7 @@ function localCliTrace(code, language) {
 }
 
 test("server: a JS trace through the server matches the local engine exactly", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
   let health = await request(handle.port, "GET", "/health");
   assert.equal(health.status, 200);
@@ -139,7 +146,7 @@ test("server: a JS trace through the server matches the local engine exactly", a
   assert.equal(health.body.version, "1.1.1");
   assert.ok(health.body.distSha);
   assert.ok(handle.addresses.indexOf("127.0.0.1") !== -1);
-  let res = await request(handle.port, "POST", "/trace", { language: "javascript", code: LOOP_JS });
+  let res = await request(handle.port, "POST", "/trace", { language: "javascript", code: LOOP_JS }, TEST_TOKEN);
   assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 300));
   assert.equal(res.body.ranOn, "local");
   assert.equal(res.body.language, "javascript");
@@ -153,27 +160,27 @@ test("server: a JS trace through the server matches the local engine exactly", a
 });
 
 test("server: /scan and /analyze through the server carry the HOT_LOOP finding", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
-  let scan = await request(handle.port, "POST", "/scan", { language: "javascript", code: LOOP_JS });
+  let scan = await request(handle.port, "POST", "/scan", { language: "javascript", code: LOOP_JS }, TEST_TOKEN);
   assert.equal(scan.status, 200);
   assert.equal(scan.body.ranOn, "local");
   assert.equal(scan.body.findings[0].code, "HOT_LOOP");
   assert.equal(scan.body.summary.events, 763);
-  let analysis = await request(handle.port, "POST", "/analyze", { language: "javascript", code: LOOP_JS });
+  let analysis = await request(handle.port, "POST", "/analyze", { language: "javascript", code: LOOP_JS }, TEST_TOKEN);
   assert.equal(analysis.status, 200);
   assert.equal(analysis.body.ranOn, "local");
   assert.ok(analysis.body.findings.some((f) => f.code === "HOT_LOOP"));
 });
 
 test("server: /translate through the server returns the code and the report", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
   let res = await request(handle.port, "POST", "/translate", {
     from: "javascript",
     to: "python",
     code: "function add(a, b) { return a + b; }\nconsole.log(add(2, 3));\n",
-  });
+  }, TEST_TOKEN);
   assert.equal(res.status, 200);
   assert.equal(res.body.ranOn, "local");
   assert.equal(res.body.report.ok, true);
@@ -181,7 +188,7 @@ test("server: /translate through the server returns the code and the report", as
 });
 
 test("server: /capabilities matches the CLI report and lists registered nodes", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
   let res = await request(handle.port, "GET", "/capabilities");
   assert.equal(res.status, 200);
@@ -193,23 +200,23 @@ test("server: /capabilities matches the CLI report and lists registered nodes", 
 
 test("server: a leg no node can run returns an honest 503, never a faked result", async (t) => {
   // Phone simulation: only javascript runs locally, no node connected.
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"] });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], token: TEST_TOKEN });
   t.after(() => handle.close());
-  let res = await request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+  let res = await request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE }, TEST_TOKEN);
   assert.equal(res.status, 503);
   assert.equal(res.body.leg, "python");
   assert.match(res.body.reason, /no connected node can run python/);
   assert.equal(res.body.events, undefined);
   // JavaScript still runs locally on the same server.
-  let js = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1 + 1;" });
+  let js = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1 + 1;" }, TEST_TOKEN);
   assert.equal(js.status, 200);
   assert.equal(js.body.ranOn, "local");
   assert.equal(js.body.result, 2);
 });
 
 test("server+node: a Python leg delegated to a node matches a local run", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"] });
-  let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port], {
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], token: TEST_TOKEN });
+  let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port, "--token", TEST_TOKEN], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   // Teardown order matters (t.after runs in registration order):
@@ -230,7 +237,7 @@ test("server+node: a Python leg delegated to a node matches a local run", async 
     let health = await request(handle.port, "GET", "/health");
     return health.body.nodes === 1;
   }, 15000, "node registration");
-  let res = await request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+  let res = await request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE }, TEST_TOKEN);
   assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 300));
   assert.notEqual(res.body.ranOn, "local");
   assert.match(res.body.ranOn, /-/); // hostname-pid
@@ -254,8 +261,8 @@ test("server: close() resolves while a node is still long-polling", async (t) =>
   // mid-poll, because server.close() waits for the keep-alive
   // poll socket and the node re-polls on it at once. The node is
   // deliberately left alive here — close() must resolve anyway.
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"] });
-  let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port], {
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], token: TEST_TOKEN });
+  let nodeProc = spawn(process.execPath, [CLI, "node", "--server", "127.0.0.1:" + handle.port, "--token", TEST_TOKEN], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(() => {
@@ -291,7 +298,7 @@ test("server: close() resolves while a node is still long-polling", async (t) =>
 });
 
 test("server: --token requires x-iroh-token on executing routes, /health stays open", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: "secret123" });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: "s".repeat(32) });
   t.after(() => handle.close());
   let noToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" });
   assert.equal(noToken.status, 401);
@@ -301,9 +308,9 @@ test("server: --token requires x-iroh-token on executing routes, /health stays o
   // crypto.timingSafeEqual with a length guard. A same-length
   // wrong token exercises the constant-time path (a different-
   // length token only exercises the guard); it must still 401.
-  let sameLengthWrongToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "secret124");
+  let sameLengthWrongToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "s".repeat(31) + "x");
   assert.equal(sameLengthWrongToken.status, 401);
-  let withToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "secret123");
+  let withToken = await request(handle.port, "POST", "/trace", { language: "javascript", code: "1;" }, "s".repeat(32));
   assert.equal(withToken.status, 200);
   assert.equal(withToken.body.result, 1);
   let health = await request(handle.port, "GET", "/health");
@@ -318,7 +325,7 @@ test("server: --token requires x-iroh-token on executing routes, /health stays o
 // legitimate clients keep working: curl / the node client send
 // no Origin and Content-Type: application/json.
 test("server: drive-by guard refuses cross-origin and non-JSON posts, legitimate clients unaffected", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
   let body = JSON.stringify({ language: "javascript", code: "1 + 1;" });
   // Cross-origin Origin, JSON content type: refused 403.
@@ -348,19 +355,19 @@ test("server: drive-by guard refuses cross-origin and non-JSON posts, legitimate
   let crossNodes = await rawRequest(handle.port, "POST", "/nodes", { origin: "http://evil.example.com", contentType: "application/json", body: JSON.stringify({ id: "x", legs: [] }) });
   assert.equal(crossNodes.status, 403);
   // Legitimate non-browser client: no Origin + JSON succeeds.
-  let legit = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/json", body: body });
+  let legit = await rawRequest(handle.port, "POST", "/trace", { token: TEST_TOKEN, contentType: "application/json", body: body });
   assert.equal(legit.status, 200, JSON.stringify(legit.body).slice(0, 200));
   assert.equal(legit.body.result, 2);
   // JSON with a charset parameter is still JSON.
-  let charset = await rawRequest(handle.port, "POST", "/trace", { contentType: "application/json; charset=utf-8", body: body });
+  let charset = await rawRequest(handle.port, "POST", "/trace", { token: TEST_TOKEN, contentType: "application/json; charset=utf-8", body: body });
   assert.equal(charset.status, 200);
   // Same-origin Origin (the server's own host:port): succeeds.
-  let sameOrigin = await rawRequest(handle.port, "POST", "/trace", { origin: "http://127.0.0.1:" + handle.port, contentType: "application/json", body: body });
+  let sameOrigin = await rawRequest(handle.port, "POST", "/trace", { token: TEST_TOKEN, origin: "http://127.0.0.1:" + handle.port, contentType: "application/json", body: body });
   assert.equal(sameOrigin.status, 200, JSON.stringify(sameOrigin.body).slice(0, 200));
   assert.equal(sameOrigin.body.result, 2);
   // Loopback spelling swap (localhost Origin, 127.0.0.1 Host,
   // same port): succeeds.
-  let localhostOrigin = await rawRequest(handle.port, "POST", "/trace", { origin: "http://localhost:" + handle.port, contentType: "application/json", body: body });
+  let localhostOrigin = await rawRequest(handle.port, "POST", "/trace", { token: TEST_TOKEN, origin: "http://localhost:" + handle.port, contentType: "application/json", body: body });
   assert.equal(localhostOrigin.status, 200);
   // A loopback Origin on the WRONG port is not this server: 403.
   let wrongPort = await rawRequest(handle.port, "POST", "/trace", { origin: "http://127.0.0.1:9", contentType: "application/json", body: body });
@@ -393,11 +400,11 @@ test("server: drive-by guard composes with token mode — token behaviour unchan
 });
 
 test("server: bad input is a 400, unknown routes are 404", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, token: TEST_TOKEN });
   t.after(() => handle.close());
-  let badLang = await request(handle.port, "POST", "/trace", { language: "cobol", code: "1;" });
+  let badLang = await request(handle.port, "POST", "/trace", { language: "cobol", code: "1;" }, TEST_TOKEN);
   assert.equal(badLang.status, 400);
-  let badTarget = await request(handle.port, "POST", "/translate", { from: "javascript", to: "cobol", code: "1;" });
+  let badTarget = await request(handle.port, "POST", "/translate", { from: "javascript", to: "cobol", code: "1;" }, TEST_TOKEN);
   assert.equal(badTarget.status, 400);
   let unknown = await request(handle.port, "GET", "/nope");
   assert.equal(unknown.status, 404);
@@ -407,15 +414,33 @@ test("server: bad input is a 400, unknown routes are 404", async (t) => {
 test("security: unauthenticated non-loopback bind is refused", async () => {
   await assert.rejects(async () => startServer({host:"0.0.0.0",port:0,quiet:true}), /token/);
 });
+
+// Row 10 (27 Dec 2026): the refusal above used to be the whole
+// rule — loopback started with no token at all and any local
+// process could execute. The token is now mandatory on every
+// bind: no token, a short token, and the default (loopback)
+// bind are all refused at startup, and the CLI surfaces the
+// same refusal as exit 1 instead of starting a server.
+test("security: loopback serve without a token is refused (row 10)", async () => {
+  await assert.rejects(async () => startServer({host:"127.0.0.1",port:0,quiet:true}), /token/);
+  await assert.rejects(async () => startServer({port:0,quiet:true}), /token/);
+  await assert.rejects(async () => startServer({host:"::1",port:0,quiet:true}), /token/);
+  await assert.rejects(async () => startServer({host:"127.0.0.1",port:0,quiet:true,token:"short"}), /at least 32 characters/);
+});
+test("security: the CLI refuses to start serve without --token (row 10)", async () => {
+  let proc = spawnSync(process.execPath, [CLI, "serve", "--port", "18471"], { encoding: "utf8", timeout: 15000 });
+  assert.equal(proc.status, 1, (proc.stdout || "") + (proc.stderr || ""));
+  assert.match(proc.stderr, /token of at least 32 characters/);
+});
 test("security: worker polling requires its issued session", async t => {
-  const h = await startServer({port:0,quiet:true});
+  const h = await startServer({port:0,quiet:true,token:TEST_TOKEN});
   t.after(() => h.close());
   assert.equal(h.host,"127.0.0.1");
-  const r = await request(h.port,"POST","/nodes",{id:"test-worker",legs:[]});
+  const r = await request(h.port,"POST","/nodes",{id:"test-worker",legs:[]},TEST_TOKEN);
   assert.equal(r.status,200);
   assert.equal(typeof r.body.session,"string");
-  assert.equal((await request(h.port,"GET","/jobs?node=test-worker")).status,403);
-  assert.equal((await request(h.port,"POST","/nodes",{id:"test-worker",legs:[]})).status,409);
+  assert.equal((await request(h.port,"GET","/jobs?node=test-worker",undefined,TEST_TOKEN)).status,403);
+  assert.equal((await request(h.port,"POST","/nodes",{id:"test-worker",legs:[]},TEST_TOKEN)).status,409);
 });
 
 // Self-scan round 3, bug 3: lib/leg.js wrote translate input to the
@@ -466,7 +491,7 @@ test("server: runLeg translate against an immediately-exiting CLI resolves with 
 // to GET /jobs poll responses, and restored in the finally.
 test("server: a job handed to a poll socket that dies before the write lands is requeued, not lost to a 504", async (t) => {
   const NODE_ID = "fake-node-31";
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 2000 });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 2000, token: TEST_TOKEN });
   t.after(() => handle.close());
   let origEnd = http.ServerResponse.prototype.end;
   let sabotageArmed = false;
@@ -490,7 +515,7 @@ test("server: a job handed to a poll socket that dies before the write lands is 
       let payload = JSON.stringify({ lease: job.lease, result: { events: [], result: 2 } });
       let req = http.request(
         { host: "127.0.0.1", port: handle.port, path: "/jobs/" + job.id + "/result", method: "POST",
-          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-session": session } },
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-token": TEST_TOKEN, "x-iroh-session": session } },
         (res) => { res.on("data", () => {}); res.on("end", resolve); }
       );
       req.on("error", reject);
@@ -501,7 +526,7 @@ test("server: a job handed to a poll socket that dies before the write lands is 
   function pollOnce() {
     if (stopped) return;
     currentPoll = http.request(
-      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-session": session } },
+      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-token": TEST_TOKEN, "x-iroh-session": session } },
       (res) => {
         let chunks = [];
         res.on("data", (c) => chunks.push(c));
@@ -522,7 +547,7 @@ test("server: a job handed to a poll socket that dies before the write lands is 
     currentPoll.end();
   }
   try {
-    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] });
+    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] }, TEST_TOKEN);
     assert.equal(reg.status, 200, JSON.stringify(reg.body).slice(0, 200));
     session = reg.body.session;
     pollOnce();
@@ -530,7 +555,7 @@ test("server: a job handed to a poll socket that dies before the write lands is 
     // arrives, so the delivery goes through the held-waiter path.
     await new Promise((r) => setTimeout(r, 250));
     sabotageArmed = true;
-    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE }, TEST_TOKEN);
     let outcome = await Promise.race([
       trace,
       new Promise((r) => setTimeout(() => r("timeout"), 15000)),
@@ -568,7 +593,7 @@ test("server: a job handed to a poll socket that dies before the write lands is 
 // resolves 200).
 test("server: a job whose delivery the node never acts on is re-offered when the node polls again", async (t) => {
   const NODE_ID = "fake-node-tracka7";
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 3000 });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 3000, token: TEST_TOKEN });
   t.after(() => handle.close());
   let stopped = false;
   let currentPoll = null;
@@ -579,7 +604,7 @@ test("server: a job whose delivery the node never acts on is re-offered when the
       let payload = JSON.stringify({ lease: job.lease, result: { events: [], result: 2 } });
       let req = http.request(
         { host: "127.0.0.1", port: handle.port, path: "/jobs/" + job.id + "/result", method: "POST",
-          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-session": session } },
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), "x-iroh-token": TEST_TOKEN, "x-iroh-session": session } },
         (res) => { res.on("data", () => {}); res.on("end", resolve); }
       );
       req.on("error", reject);
@@ -590,7 +615,7 @@ test("server: a job whose delivery the node never acts on is re-offered when the
   function pollOnce() {
     if (stopped) return;
     currentPoll = http.request(
-      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-session": session } },
+      { host: "127.0.0.1", port: handle.port, path: "/jobs?node=" + encodeURIComponent(NODE_ID), method: "GET", headers: { "x-iroh-token": TEST_TOKEN, "x-iroh-session": session } },
       (res) => {
         let chunks = [];
         res.on("data", (c) => chunks.push(c));
@@ -616,12 +641,12 @@ test("server: a job whose delivery the node never acts on is re-offered when the
     currentPoll.end();
   }
   try {
-    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] });
+    let reg = await request(handle.port, "POST", "/nodes", { id: NODE_ID, legs: [{ leg: "python", available: true }] }, TEST_TOKEN);
     assert.equal(reg.status, 200, JSON.stringify(reg.body).slice(0, 200));
     session = reg.body.session;
     pollOnce();
     await new Promise((r) => setTimeout(r, 250));
-    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE });
+    let trace = request(handle.port, "POST", "/trace", { language: "python", code: PY_CODE }, TEST_TOKEN);
     let outcome = await Promise.race([
       trace,
       new Promise((r) => setTimeout(() => r("timeout"), 15000)),
@@ -653,7 +678,7 @@ test("server: a job whose delivery the node never acts on is re-offered when the
 // the execution count is observable: the fixed node leaves
 // exactly one line; the old one left two.
 test("server+node: a job whose result post is lost is re-offered but NOT re-executed", async (t) => {
-  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 30000 });
+  let handle = await startServer({ host: "127.0.0.1", port: 0, longPollMs: 1000, quiet: true, localLegs: ["javascript"], timeoutMs: 30000, token: TEST_TOKEN });
   let dir = fs.mkdtempSync(path.join(os.tmpdir(), "iroh-node-reoffer-"));
   let counter = path.join(dir, "counter.txt");
   let driver = path.join(dir, "driver.js");
@@ -677,13 +702,14 @@ test("server+node: a job whose result post is lost is re-offered but NOT re-exec
     "  return realRequest.apply(this, arguments);",
     "};",
     "const { runNode } = require(process.env.IROH_NODE_LIB);",
-    "runNode({ server: \"127.0.0.1:\" + process.env.IROH_TEST_PORT });",
+    "runNode({ server: \"127.0.0.1:\" + process.env.IROH_TEST_PORT, token: process.env.IROH_TEST_TOKEN });",
     "",
   ].join("\n"));
   let nodeProc = spawn(process.execPath, [driver], {
     stdio: ["ignore", "pipe", "pipe"],
     env: Object.assign({}, process.env, {
       IROH_TEST_PORT: String(handle.port),
+      IROH_TEST_TOKEN: TEST_TOKEN,
       IROH_NODE_LIB: path.join(__dirname, "..", "lib", "node.js"),
       IROH_TEST_COUNTER: counter,
     }),
@@ -703,7 +729,7 @@ test("server+node: a job whose result post is lost is re-offered but NOT re-exec
     "    f.write(\"x\\n\")\n" +
     "print(42)\n";
   let outcome = await Promise.race([
-    request(handle.port, "POST", "/trace", { language: "python", code: code }),
+    request(handle.port, "POST", "/trace", { language: "python", code: code }, TEST_TOKEN),
     new Promise((r) => setTimeout(() => r("timeout"), 45000)),
   ]);
   assert.notEqual(outcome, "timeout", "the trace never resolved — the re-offer recovery broke");

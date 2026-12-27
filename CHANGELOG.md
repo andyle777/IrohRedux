@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Security (2026-12-27, scan row 10 closed): `iroh serve` now
+  requires a token of at least 32 characters on every bind,
+  loopback included. The requirement previously applied only
+  beyond loopback, so a loopback server executed for any local
+  process or local user with no auth at all. There is no
+  tokenless mode: `startServer` refuses to start without a
+  valid token, and the CLI exits 1 with the reason. The Android
+  app already passes its per-install 64-hex token (AND-01), so
+  the phone flow is unchanged; `/health` and `/capabilities`
+  stay open. `tests/server.test.js` starts every test server
+  with a token and threads it through the node, fake-node and
+  driver flows; two new tests pin the loopback startup refusal
+  and the CLI refusal. 1034 -> 1036 tests (739 -> 741 Node).
 - Fix (2026-11-22, Amendment A13): the BASIC -> JavaScript leg
   prints booleans, commas and glued values exactly like the
   interpreter. A printed or stored comparison/AND/OR/NOT result

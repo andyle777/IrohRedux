@@ -1,4 +1,4 @@
-> **Maintenance security notice:** This service is trusted-code only, not an OS sandbox. Default binding is now loopback; explicit non-loopback binding requires a token of at least 32 characters. HTTP is plaintext: use a trusted isolated network or authenticated encrypted tunnel. Updated workers require a server-issued session and per-job lease. Older workers and Android launchers may need updating. Execution concurrency is limited to four operations and captured output to 8 MiB per server-run leg. POSIX process-group termination is best effort, not complete isolation; Windows child-tree containment is not implemented. The historical examples below describe the original protocol and must not be used as a security guarantee.
+> **Maintenance security notice:** This service is trusted-code only, not an OS sandbox. Default binding is loopback, and every binding — loopback included — requires a token of at least 32 characters; there is no tokenless mode. HTTP is plaintext: use a trusted isolated network or authenticated encrypted tunnel. Updated workers require a server-issued session and per-job lease. Older workers and Android launchers may need updating. Execution concurrency is limited to four operations and captured output to 8 MiB per server-run leg. POSIX process-group termination is best effort, not complete isolation; Windows child-tree containment is not implemented. The historical examples below describe the original protocol and must not be used as a security guarantee.
 
 # IrohRedux server & node — the phone is a local server, the laptop is a local node
 
@@ -33,18 +33,21 @@ Ready — Node v26.13.1 · IrohRedux 1.1.1 · JS legs only (no python3 on Androi
 On a laptop (or any box) for testing:
 
 ```
-iroh serve [--port 8471] [--host 127.0.0.1] [--token T] [--timeout-ms 120000]
+iroh serve [--port 8471] [--host 127.0.0.1] --token T [--timeout-ms 120000]
 ```
 
 - `--port` — default **8471**, override with `--port N`.
 - `--host` — default `127.0.0.1`; explicitly select `0.0.0.0` with a strong token (every local interface, so a laptop
   on the same Wi-Fi reaches it). `--host 127.0.0.1` is loopback-only.
-- `--token` — when set, every executing route and every node route
-  requires the header `x-iroh-token: <token>` (401 without it; the
-  comparison is timing-safe). `/health` and `/capabilities` stay
-  open. Without a token the server binds loopback only, prints a
-  startup warning, and any local process or local user can execute
-  without auth — a token is recommended even on loopback.
+- `--token` — **required**: a token of at least 32 characters on
+  every bind, loopback included; without one the server refuses
+  to start — there is no tokenless mode. Every executing route
+  and every node route requires the header
+  `x-iroh-token: <token>` (401 without it; the comparison is
+  timing-safe). `/health` and `/capabilities` stay open. The
+  Android app generates a per-install token, passes it itself,
+  and shows it on the status line — read it there and give the
+  same value to the laptop's `iroh node --token`.
 - Browser drive-by guard — every state-changing request
   (POST/PUT/DELETE/PATCH) carrying an `Origin` header is refused
   (403) unless the Origin is the server's own host or a loopback
@@ -52,8 +55,9 @@ iroh serve [--port 8471] [--host 127.0.0.1] [--token T] [--timeout-ms 120000]
   request must send `Content-Type: application/json` (415
   otherwise). Non-browser clients (curl, the node client) send no
   Origin and are unaffected. This stops a web page in a local
-  browser from firing a form/simple request at the server; it
-  does not authenticate local processes (see `--token`).
+  browser from firing a form/simple request at the server;
+  local processes authenticate with the mandatory token (see
+  `--token`).
 - `--timeout-ms` — how long a request waits for a delegated job
   (default 120000). The CLI itself has no timeout; the server must
   impose one or an HTTP request could hang forever.
@@ -72,7 +76,7 @@ Request logging goes to stderr, so stdout stays parseable.
 On the laptop:
 
 ```
-iroh node --server 192.168.1.5:8471 [--token T]
+iroh node --server 192.168.1.5:8471 --token T
 ```
 
 The node registers the legs this machine can run, long-polls for
@@ -240,8 +244,8 @@ it at once if it is already polling).
 | Setting | Default | Override |
 | ------- | ------- | -------- |
 | Port | 8471 | `--port N` |
-| Host | 127.0.0.1 (loopback only) | `--host H` (non-loopback requires a token of at least 32 characters) |
-| Token | none — loopback only, a startup warning is printed, and any local process or local user can execute without auth; a token is recommended even on loopback | `--token T` |
+| Host | 127.0.0.1 (loopback only) | `--host H` (a token of at least 32 characters is required on every bind) |
+| Token | required — at least 32 characters; the server refuses to start without one, loopback included | `--token T` |
 | Request / job timeout | 120 s | `--timeout-ms N` |
 | Long-poll hold | 25 s | server option `longPollMs` |
 | Node pruned after | 30 s without a poll | server option `nodeTimeoutMs` |
@@ -269,7 +273,8 @@ is a CRC32 of kind:file:site — the two runs write the same code
 to different temp files, so the hash legitimately differs and the
 test compares everything else); (c) a leg with no capable node
 returns an honest 503; (d) the server works on loopback with no
-internet. Token auth (401 without, 200 with) and bad-input/unknown
+internet. Token auth (401 without, 200 with), the mandatory-token
+startup refusal on loopback, and bad-input/unknown
 routes are covered too.
 
 What is NOT verified here: there is no real phone and no second

@@ -7,7 +7,7 @@ table discipline, NVIDIA-skills programme, 27 Dec 2026.)
 | Symptom | Cause | Action |
 |---|---|---|
 | Browser build fails with a bare `Cannot read properties of undefined (reading 'magicString')` | `src/` gained ES2016+ syntax (`async`/`await`, `for...of`, `?.`, `??`) that buble cannot transpile | Find the new construct in `src/`, rewrite it as ES2015 (Promise chains, indexed loops), rebuild with `npm run dist` |
-| `iroh serve` refuses a non-loopback host | Non-loopback binding requires `--token` of at least 32 characters | Pass `--token <32+ chars>`, or bind loopback (the default) |
+| `iroh serve` refuses to start | A token of at least 32 characters is required on every bind, loopback included (row 10, 27 Dec 2026); there is no tokenless mode | Pass `--token <32+ chars>` to `iroh serve`, and the same value to `iroh node --token` |
 | Phone server reachable on the phone but not from the laptop | The app started serve without a non-loopback host/token, so it bound loopback only | Use the address **and token** shown on the app's status line |
 | A leg reports unavailable on Windows though the tool is installed | Capability probing must resolve the bare name through `PATHEXT` | Fixed in `lib/capabilities.js` (27 Dec 2026); on older builds, add the tool's directory to `PATH` and restart |
 | Scan schema validation rejects a real scan | Findings for `ONE_SIDED_BRANCH`, `ZERO_ITERATION_LOOP` and `THROWING_PATH` carry `neuron: null` by design | Fixed in `schemas/scan.schema.json` (27 Dec 2026): `neuron` accepts object or null |
