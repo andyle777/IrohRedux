@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.irohredux.app">
+
+    <!-- Hardening step 6: allowBackup=false (the app's files hold
+         the engine payload and user programs; nothing in them is
+         backup material), and the payload-hosting activity runs
+         in its own :payload process, separate from the app's
+         default process. No INTERNET permission: that is the
+         next step in the ruled order, after the step-4 gate. -->
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light">
+        <activity
+            android:name=".MainActivity"
+            android:process=":payload"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

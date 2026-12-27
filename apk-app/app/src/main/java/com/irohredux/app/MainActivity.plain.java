@@ -22,7 +22,10 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -60,6 +63,19 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the JavaScript legs (trace / analyze / scan / live / direct /
  * translate to Python) are the working core. The Python and IrohScript
  * sources still ship in the APK as reference material.
+ *
+ * Hardening step 4 (26 Dec 2026, Aether brief W1): the extracted
+ * payload tree is verified on every launch against a build-time
+ * SHA-256 manifest (assets/payload-manifest.sha256, generated over
+ * assets/iroh/ by gen_payload_manifest.py during the build) and
+ * setup fails closed on any missing, altered or extra file — see
+ * verifyPayloadTree below. setup-version.txt is a cache hint for
+ * skipping the copy only; it is not an integrity check. Step 6:
+ * the manifest sets allowBackup=false and runs this activity in
+ * its own :payload process, and every spawned child already gets
+ * HOME pinned to the private files dir (the step-2/3 environment
+ * code). INTERNET is deliberately not requested — it is the next
+ * step in the ruled order, after this gate.
  */
 public class MainActivity extends Activity {
 
@@ -209,6 +225,36 @@ public class MainActivity extends Activity {
                     out.write(version.getBytes(StandardCharsets.UTF_8));
                 }
             }
+            // Hardening step 4 (Aether brief W1): the payload
+            // tree is verified against the build-time hash
+            // manifest on EVERY launch, before anything executes
+            // from it — the marker above is now only a cache hint
+            // for skipping the copy, never an integrity check
+            // (anything that can write the tree can rewrite the
+            // marker; the manifest lives inside the signed APK).
+            // Fail closed: a tree that does not match its
+            // manifest exactly — a missing, altered or extra
+            // file — is never run from. One recovery is allowed
+            // when the CACHED tree fails (a fresh copy that fails
+            // means the APK itself is inconsistent, and there is
+            // nothing sound to recover to): wipe the tree,
+            // restore the pristine bytes from the APK, and
+            // verify again. If the restored tree still fails,
+            // setup aborts and the app stays not-ready.
+            String integrityProblem = verifyPayloadTree();
+            if (integrityProblem != null && alreadyDone) {
+                setStatus("Payload failed its integrity check — restoring it from the APK…");
+                deleteRecursively(irohDir);
+                copyAssetDir("iroh", irohDir);
+                try (OutputStream out = new FileOutputStream(marker)) {
+                    out.write(version.getBytes(StandardCharsets.UTF_8));
+                }
+                integrityProblem = verifyPayloadTree();
+            }
+            if (integrityProblem != null) {
+                throw new IOException("payload integrity check failed: "
+                        + integrityProblem);
+            }
             String nodeVersion = runSimple(
                     new String[]{nodeBin.getAbsolutePath(), "--version"}, irohDir);
             ready = true;
@@ -219,6 +265,137 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             setStatus("Setup failed: " + e.getMessage());
         }
+    }
+
+    // ---- Hardening step 4 (Aether brief W1): payload hash gate ----
+
+    private static final String PAYLOAD_MANIFEST_ASSET = "payload-manifest.sha256";
+
+    /** Verifies the extracted payload tree (filesDir/iroh)
+     * against the build-time manifest. Returns null on a pass,
+     * otherwise a short description of the problem. A manifest
+     * that cannot even be read is a failure, not a skip: an
+     * unverifiable payload is an untrusted payload. */
+    private String verifyPayloadTree() {
+        Map<String, String> manifest;
+        try (InputStream in = getAssets().open(PAYLOAD_MANIFEST_ASSET)) {
+            manifest = parsePayloadManifest(in);
+        } catch (IOException e) {
+            return "payload manifest unreadable: " + e.getMessage();
+        }
+        return verifyPayload(manifest, irohDir);
+    }
+
+    /** Parses the manifest's sha256sum-shaped lines
+     * ("<hex> <relative/path>", forward slashes); '#' comments
+     * and blank lines are skipped. Static and Android-free so
+     * the desktop harness can exercise it verbatim (see
+     * harness/GateCheck.java). */
+    private static Map<String, String> parsePayloadManifest(InputStream in)
+            throws IOException {
+        Map<String, String> out = new HashMap<>();
+        BufferedReader r = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8));
+        String line;
+        while ((line = r.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            int sp = line.indexOf(' ');
+            if (sp <= 0 || sp == line.length() - 1) continue;
+            out.put(line.substring(sp + 1).trim(), line.substring(0, sp));
+        }
+        return out;
+    }
+
+    /** The gate itself: the tree under root must contain
+     * exactly the manifest's files, each with its manifest
+     * SHA-256. Returns null when the tree passes, otherwise the
+     * first problem found (entries are checked in sorted order
+     * so the report is deterministic). Static and Android-free
+     * — harness/GateCheck.java runs this verbatim against the
+     * real payload on the desktop. */
+    private static String verifyPayload(Map<String, String> manifest, File root) {
+        if (manifest.isEmpty()) return "payload manifest is empty";
+        if (!root.isDirectory()) return "payload tree missing: " + root;
+        Map<String, File> actual = new HashMap<>();
+        collectPayloadFiles(root, "", actual);
+        List<String> expected = new ArrayList<>(manifest.keySet());
+        Collections.sort(expected);
+        for (String rel : expected) {
+            File f = actual.get(rel);
+            if (f == null) return "payload file missing: " + rel;
+            String got;
+            try {
+                got = sha256Hex(f);
+            } catch (IOException e) {
+                return "payload file unreadable: " + rel
+                        + " (" + e.getMessage() + ")";
+            }
+            if (!got.equals(manifest.get(rel))) {
+                return "payload file failed its hash check: " + rel;
+            }
+        }
+        List<String> present = new ArrayList<>(actual.keySet());
+        Collections.sort(present);
+        for (String rel : present) {
+            if (!manifest.containsKey(rel)) {
+                return "unexpected file in the payload tree: " + rel;
+            }
+        }
+        return null;
+    }
+
+    /** Records every file under dir as "relative/path" -> file,
+     * with forward slashes, matching the manifest's paths. */
+    private static void collectPayloadFiles(File dir, String prefix,
+                                            Map<String, File> out) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            String rel = prefix.isEmpty() ? k.getName() : prefix + "/" + k.getName();
+            if (k.isDirectory()) {
+                collectPayloadFiles(k, rel, out);
+            } else if (k.isFile()) {
+                out.put(rel, k);
+            }
+        }
+    }
+
+    /** SHA-256 of a file's bytes, lowercase hex. */
+    private static String sha256Hex(File f) throws IOException {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 unavailable", e);
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) md.update(buf, 0, n);
+        }
+        byte[] digest = md.digest();
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    /** Recursive delete, for the step-4 recovery path in
+     * setup(). Best-effort per entry: a file that refuses to
+     * delete stays behind, and the re-verification that follows
+     * the recovery copy will catch it as an extra or altered
+     * file and fail closed. */
+    private static void deleteRecursively(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRecursively(k);
+            }
+        }
+        f.delete();
     }
 
     private void runCli(String[] flags) {

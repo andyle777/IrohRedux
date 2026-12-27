@@ -1,0 +1,118 @@
+Hardening steps 4 + 6 results — 26 Dec 2026
+============================================
+
+Step 4 (build-time hash manifest + startup gate) and step 6
+(isolated process + allowBackup=false + HOME), implemented in
+both MainActivity variants, AndroidManifest.xml, build_apk.sh
+and the new gen_payload_manifest.py. Desktop evidence only —
+no device rows were run; nothing was installed or pushed.
+
+WHAT CHANGED
+- gen_payload_manifest.py (new, _work/): walks
+  assets/iroh/, writes assets/payload-manifest.sha256
+  (sha256sum format, paths sorted, LF). build_apk.sh runs it
+  before assembling, so the manifest in a built APK always
+  matches the assets zipped into that same APK.
+- MainActivity (both variants): setup() verifies the
+  extracted tree against the manifest on every launch, after
+  the copy decision and before the node probe / server start,
+  and fails closed (setup aborts, app stays not-ready, status
+  line reads "Setup failed: payload integrity check failed:
+  ..."). A failed CACHED tree gets one recovery: wipe,
+  re-copy from the APK, re-verify. A failed FRESH copy gets
+  none. setup-version.txt is now only the copy-skip cache
+  hint. Gate core (parsePayloadManifest / verifyPayload /
+  collectPayloadFiles / sha256Hex / deleteRecursively) is
+  static and Android-free; the two variants' blocks are
+  byte-identical (gen_gate_harness.py checks before
+  generating).
+- Manifest coverage: all 51 files under assets/iroh/
+  (1,456,402 bytes): cli/iroh.js, dist/iroh-node.js, lib/*.js,
+  python/, cpp/, irohscript/, package.json, README, LICENSE.
+  Missing, altered AND extra files all fail the gate.
+  Native libs (libnode.so + .so set in nativeLibraryDir) are
+  NOT covered: they are platform-extracted from the signed
+  APK into a directory the app cannot write — named scope
+  limit, not an oversight.
+- AndroidManifest.xml (step 6): allowBackup true -> false;
+  MainActivity gains android:process=":payload" (the
+  payload-hosting component — activity, node spawner, and in
+  the server variant the serve supervisor — runs in its own
+  process, separate from the default process). True
+  isolatedProcess semantics are service-only and cannot host
+  this payload: an isolated process runs under a throwaway
+  uid with no access to the app's private files and can hold
+  no permissions, ever (it would also permanently block the
+  ruled next step, INTERNET). Named residual, not silently
+  substituted. HOME: already pinned to the private files dir
+  at all three spawn sites in both variants by the step-2/3
+  environment code (verified in source, unchanged).
+  INTERNET: NOT added — zero uses-permission in both built
+  APKs, confirmed by aapt2 badging.
+
+BYTE-IDENTITY / NO-TOUCH CHECKS
+- Whole-file diff vs backups-2026-12-26/: both MainActivity
+  variants changed by pure insertion only (177 added lines,
+  0 removed, each) — no existing line altered.
+- startServer extracted from the pre-change backup and the
+  new server source: identical (the listening-line contract
+  block is untouched; the plain variant has no startServer).
+- Runner/tree-kill machinery re-extracted from the new
+  source (gen_harness.py): TreeKillExtract.java and
+  OldExtract.java byte-identical to the committed extracts
+  from the pre-step-4/6 source.
+
+GATE HARNESS (harness/GateCheck.java, verbatim GateExtract)
+    manifest entries parsed: 51
+    PASS real payload verifies -> null
+    PASS flipped byte in dist/iroh-node.js -> payload file failed its hash check: dist/iroh-node.js
+    PASS cli/iroh.js deleted -> payload file missing: cli/iroh.js
+    PASS rogue file lib/rogue.js added -> unexpected file in the payload tree: lib/rogue.js
+    PASS manifest hash for LICENSE altered -> payload file failed its hash check: LICENSE
+    PASS empty manifest refused -> payload manifest is empty
+    GATECHECK: 6/6 PASS
+
+COMPILE (javac, JDK 17, -cp android-34/android.jar, the
+build_apk.sh recipe): SERVER VARIANT COMPILES; PLAIN VARIANT
+COMPILES. New APIs used: java.security.MessageDigest only —
+present in the android-34 stub jar and api-versions.xml.
+No ProcessHandle, no other new Android APIs (the step-6
+changes are manifest attributes + build tooling).
+
+TREE-KILL REGRESSION (TreeKillDriver, both JVM modes,
+against the post-change source; extracts identical, above):
+PRIMARY and FALLBACK both EXIT=0. CASE7 bar met both modes
+(grandchild dead, reader threads back to baseline 0);
+fork storm 203 pids, 0 survivors both modes; unrelated
+sleeper never killed; B/C regressions pass. Full output
+reproduced in the run log (identical in shape to
+results-treekill-2026-12-25.txt).
+
+APK BUILDS (build_apk.sh, manual aapt2+javac+d8 pipeline,
+version 1.1.1 code 111, debug-signed — compile-verification
+builds, NOT releases, NOT installed):
+- server: 1.1.1-step46-2026-12-26/iroh-1.1.1.apk
+  104,422,165 bytes
+  sha256 afc77753e37e8994614785111d6f03b03f1fe7a2fd0123cafbf9d80a0b03b3b2
+- plain: 1.1.1-step46-plain-2026-12-26/iroh-1.1.1.apk
+  104,418,069 bytes
+  sha256 089358a6c1394660ca4b72f2251be43fbb846aea1bf627ce24273e973b5715b2
+Both apksigner-verified by the build script. Binary manifest
+dump (aapt2 xmltree) on both: allowBackup=false,
+process=":payload", no uses-permission entries. The server
+APK's embedded assets/payload-manifest.sha256 is
+byte-identical to the generated source manifest, and all 51
+payload files extracted from that APK verify against it
+(sha256sum -c: 0 non-OK lines).
+
+NOT TESTED ON A DEVICE (open rows, honestly labelled)
+- First launch of a step-4/6 APK on ART: gate pass on a
+  pristine install; fail-closed status on a tampered tree;
+  the cached-tree recovery path end to end.
+- android:process=":payload" behaviour on device (process
+  separation is manifest-proven only).
+- Whether anything on device writes into filesDir/iroh
+  during normal runs (a runtime write there now fails the
+  NEXT launch's gate until the recovery re-copy — by design,
+  but the device receipt is the proof it doesn't misfire).
+- dumpsys meminfo / RSS for the gated build.
