@@ -431,5 +431,22 @@ class TestClient(unittest.TestCase):
                          {"calls", "depth", "repeat", "imbalance", "mix", "coverage"})
 
 
+
+class TestSetDeterminism(unittest.TestCase):
+    # NVIDIA-upgrade programme (27 Dec 2026): set values must be
+    # emitted in a stable order, not hash-randomised order.
+    def test_set_values_sorted_by_repr(self):
+        events, _ = trace_python(
+            "s = {'alpha', 'beta', 'gamma', 'delta', 'epsilon'}\n"
+        )
+        assigns = [e for e in events
+                   if e.get("event") == "ASSIGN" and e.get("value")]
+        vals = [e["value"] for e in assigns
+                if isinstance(e.get("value"), list)]
+        self.assertTrue(vals)
+        for v in vals:
+            self.assertEqual(v, sorted(v, key=repr))
+
+
 if __name__ == "__main__":
     unittest.main()

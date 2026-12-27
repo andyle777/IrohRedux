@@ -184,3 +184,21 @@ test("CLI scan-diff on a missing or scan-less file is a usage error", () => {
   assert.equal(proc2.status, 2);
   assert.ok(proc2.stderr.includes("no scan document"));
 });
+
+// NVIDIA-upgrade programme (27 Dec 2026): scan-diff honesty regressions.
+test("a scan that does not record truncation diffs as incomplete", () => {
+  let doc = Iroh.scanTrace(HOT);
+  let stripped = JSON.parse(JSON.stringify(doc));
+  delete stripped.summary.findingsTruncated;
+  let diff = Iroh.diffScans(stripped, doc);
+  assert.equal(diff.complete, false);
+});
+test("a persistent warning whose evidence worsens is regressed", () => {
+  let before = Iroh.scanTrace(HOT);
+  let after = JSON.parse(JSON.stringify(before));
+  for (const f of after.findings) {
+    if (f.evidence && typeof f.evidence.iterations === "number") f.evidence.iterations *= 1000;
+  }
+  let diff = Iroh.diffScans(before, after);
+  assert.equal(diff.verdict, "regressed");
+});

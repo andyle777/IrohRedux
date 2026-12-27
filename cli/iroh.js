@@ -335,10 +335,12 @@ function printUsage() {
     "serve starts the local server (see SERVER.md): the phone side.\n" +
     "It serves /trace, /analyze, /scan, /translate, /capabilities\n" +
     "and /health as JSON over the local network (default port 8471,\n" +
-    "all interfaces), runs the legs this box can run, and delegates\n" +
-    "the rest to connected nodes. --token requires the header\n" +
-    "x-iroh-token on every executing route; without it there is no\n" +
-    "auth and the local network is the whole security model.\n" +
+    "loopback only by default), runs the legs this box can run, and\n" +
+    "delegates the rest to connected nodes. Binding a non-loopback\n" +
+    "host requires --token of at least 32 characters; the token is\n" +
+    "sent as the header x-iroh-token on every executing route. On\n" +
+    "loopback without a token there is no auth: any local process\n" +
+    "can execute (see SERVER.md).\n" +
     "node connects this machine to a server as a worker (see\n" +
     "SERVER.md): the laptop side. It registers the legs this box\n" +
     "can run, long-polls for jobs, runs each leg with the local CLI,\n" +

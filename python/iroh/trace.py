@@ -126,7 +126,7 @@ def _safe(value, depth=3, seen=None):
             out[str(k)] = _safe(v, depth - 1, seen)
         return out
     if isinstance(value, (set, frozenset)):
-        return [_safe(v, depth - 1, seen) for v in list(value)[:50]]
+        return [_safe(v, depth - 1, seen) for v in sorted(value, key=repr)[:50]]
     return repr(value)
 
 

@@ -4,7 +4,7 @@
   "title": "IrohRedux CLI event line",
   "description": "One event object in the CLI JSON Lines stream. Library trace events and events embedded in a scan may omit language; CLI event lines always include it.",
   "type": "object",
-  "required": ["type", "event", "category", "trigger", "language"],
+  "required": ["type", "event", "category", "trigger"],
   "properties": {
     "type": { "const": "event" },
     "event": { "type": "string" },

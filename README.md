@@ -420,6 +420,10 @@ and do not reflect.
 - [API](API.md) — the full API reference, including every CLI flag
   and the translate `verify` block.
 - [Changelog](CHANGELOG.md) — what changed, per version.
+- [Troubleshooting](docs/troubleshooting.md) — symptom → cause →
+  action for the documented failure modes.
+- [Dev Engine runbook](docs/dev-engine-runbook.md) — how changes
+  are reviewed, verified and landed.
 - [Memory model](docs/memory.md) — the trace memory/state model
   for AI consumers.
 - [Offline memory catalog](docs/offline-memory-catalog.md) — the

@@ -16566,7 +16566,11 @@ function inspectSource(code) {
   try {
     ast = parse$1(code);
   } catch (e) {
-    return null;
+    try {
+      ast = parse$1(code, { sourceType: "module" });
+    } catch (e2) {
+      return null;
+    }
   }
   let statements = 0;
   let blindSpots = 0;
@@ -16923,16 +16927,20 @@ function analyze(events, options) {
   for (let ii = 0; ii < reachableList.length; ++ii) {
     if (!firedSet[reachableList[ii]]) missingCategories.push(reachableList[ii]);
   }
+  let firedReachable = 0;
+  for (let ii = 0; ii < firedCategories.length; ++ii) {
+    if (reachableSet[firedCategories[ii]]) firedReachable += 1;
+  }
   let coverage = {
-    fired: firedCategories.length,
+    fired: firedReachable,
     reachable: reachableList.length,
     total: totalCategories,
     value: reachableList.length > 0
-      ? Math.round((firedCategories.length / reachableList.length) * 10000) / 10000
+      ? Math.round((firedReachable / reachableList.length) * 10000) / 10000
       : 0,
     firedCategories: firedCategories,
     missingCategories: missingCategories,
-    note: firedCategories.length + " of " + reachableList.length + " reachable for a " + language +
+    note: firedReachable + " of " + reachableList.length + " reachable for a " + language +
       " trace (" + totalCategories + " exist in the model). Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
   };
 
@@ -17035,7 +17043,7 @@ function analyzeTrace(code, options) {
   let out = withProgramOutputOnStderr(function() {
     return iroh.trace(code, options);
   });
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
 }
@@ -17049,7 +17057,7 @@ function analyzeTrace(code, options) {
 function analyzeTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return withProgramOutputOnStderrAsync(function() {
     return iroh.traceAsync(code, options);
@@ -17063,7 +17071,7 @@ function analyzeTraceAsync(code, options) {
 function analyzeModule(code, options) {
   options = options || {};
   let iroh = this;
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return iroh.traceModule(code, options).then(function(out) {
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -17123,7 +17131,11 @@ function toVector(events, options) {
   for (let ii = 0; ii < events.length; ++ii) {
     if (events[ii].category) fired[events[ii].category] = true;
   }
-  let firedCount = Object.keys(fired).length;
+  let firedCount = 0;
+  let firedKeys = Object.keys(fired);
+  for (let ii = 0; ii < firedKeys.length; ++ii) {
+    if (reachableList.indexOf(firedKeys[ii]) !== -1) firedCount += 1;
+  }
   let coverage = reachableList.length > 0
     ? Math.round((firedCount / reachableList.length) * 10000) / 10000
     : 0;
@@ -17624,11 +17636,14 @@ function diffScans(before, after) {
     },
   };
 
-  let beforeTruncated = typeof beforeSummary.findingsTruncated === "number"
-    ? beforeSummary.findingsTruncated : 0;
-  let afterTruncated = typeof afterSummary.findingsTruncated === "number"
-    ? afterSummary.findingsTruncated : 0;
-  let complete = beforeTruncated === 0 && afterTruncated === 0;
+  let beforeKnown = typeof beforeSummary.findingsTruncated === "number";
+  let afterKnown = typeof afterSummary.findingsTruncated === "number";
+  let beforeTruncated = beforeKnown ? beforeSummary.findingsTruncated : 0;
+  let afterTruncated = afterKnown ? afterSummary.findingsTruncated : 0;
+  // Absent is not zero: a scan that does not say whether it was
+  // truncated is unknown, and unknown never reads as complete.
+  let complete = beforeKnown && afterKnown &&
+    beforeTruncated === 0 && afterTruncated === 0;
 
   let resolvedWarnings = 0;
   let resolvedInfos = 0;
@@ -17647,9 +17662,28 @@ function diffScans(before, after) {
     if (persistent[ii].changed) changedPersistent += 1;
   }
 
+  // A persistent finding whose numeric evidence grew got worse even
+  // though nothing was introduced or resolved: count it against the
+  // verdict (and a shrinking one in its favour), or a finding that
+  // worsens a thousandfold would read as merely "mixed".
+  let persistentScore = 0;
+  for (ii = 0; ii < persistent.length; ++ii) {
+    if (!persistent[ii].changed) continue;
+    let fields = Object.keys(persistent[ii].evidenceDelta);
+    let net = 0;
+    for (let ff = 0; ff < fields.length; ++ff) {
+      net += persistent[ii].evidenceDelta[fields[ff]].delta;
+    }
+    let weight = persistent[ii].severity === "warning" ? 2 : 1;
+    // Only worsening counts: a shrinking persistent finding is a
+    // wash by the suite's pinned semantics (evidence movement
+    // without resolution is "mixed", never an improvement).
+    if (net > 0) persistentScore -= weight;
+  }
+
   let movement = resolved.length + introduced.length + changedPersistent;
   let verdictScore = 2 * (resolvedWarnings - introducedWarnings) +
-    (resolvedInfos - introducedInfos);
+    (resolvedInfos - introducedInfos) + persistentScore;
   let verdict;
   if (movement === 0) verdict = "unchanged";
   else if (verdictScore > 0) verdict = "improved";
@@ -17671,7 +17705,12 @@ function diffScans(before, after) {
     complete: complete,
     verdict: verdict,
   };
-  if (!complete) {
+  if (!complete && (!beforeKnown || !afterKnown)) {
+    doc.note =
+      "At least one scan does not record whether it was truncated " +
+      "by the maxFindings cap (summary.findingsTruncated absent), " +
+      "so this diff cannot be read as complete.";
+  } else if (!complete) {
     doc.note =
       "One of the scans was truncated by the maxFindings cap " +
       "(before dropped " + beforeTruncated + ", after dropped " +
@@ -26887,6 +26926,7 @@ function makeCodegenEmitter() {
   let lines = [];
   let indentLevel = 0;
   let needsPymod = false;
+  let needsDiv = false;
   let usedBuiltins = {};
   function indentStr() { return "  ".repeat(indentLevel); }
   function emitLine(text) { lines.push(indentStr() + text); }
@@ -26909,7 +26949,10 @@ function makeCodegenEmitter() {
     } else if (node.node === "Name") {
       out = node.name;
     } else if (node.node === "BinOp") {
-      if (node.op === "MOD") {
+      if (node.op === "DIV") {
+        needsDiv = true;
+        out = "__iroh_div(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
+      } else if (node.op === "MOD") {
         needsPymod = true;
         out = "__iroh_pymod(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
       } else {
@@ -26918,6 +26961,7 @@ function makeCodegenEmitter() {
         out = expr(node.left, prec) + " " + map[node.op] + " " + expr(node.right, prec + 1);
       }
     } else if (node.node === "UnaryOp") {
+      if (node.op !== "NOT" && node.op !== "NEG") throw compileError("unary operator '" + node.op + "' is not in the v1 scope");
       out = (node.op === "NOT" ? "!" : "-") + expr(node.operand, 6);
     } else if (node.node === "Call") {
       let calleeText = expr(node.callee, 7);
@@ -27042,8 +27086,12 @@ function makeCodegenEmitter() {
     if (defs.length > 0 && rest.length > 0) lines.push("");
     for (let ii = 0; ii < rest.length; ++ii) stmt(rest[ii]);
     let header = [];
+    if (needsDiv) {
+      header.push("function __iroh_div(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: division by zero\"); return a / b; }");
+      header.push("");
+    }
     if (needsPymod) {
-      header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
+      header.push("function __iroh_pymod(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: modulo by zero\"); return ((a % b) + b) % b; }");
       header.push("");
     }
     let emittedBuiltins = [];

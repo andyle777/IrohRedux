@@ -50,7 +50,7 @@
           "severity": { "type": "string" },
           "message": { "type": "string" },
           "evidence": { "type": "object" },
-          "neuron": { "type": "object" }
+          "neuron": { "type": ["object", "null"] }
         },
         "additionalProperties": true
       }

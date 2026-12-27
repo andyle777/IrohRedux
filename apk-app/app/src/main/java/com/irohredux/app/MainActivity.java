@@ -16,6 +16,7 @@ import org.json.JSONObject;
 import java.lang.reflect.Field;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -52,18 +53,25 @@ import java.util.concurrent.atomic.AtomicInteger;
  * --direct|--translate python], with a 30 s cap (the CLI has no timeout
  * of its own, so the app imposes one).
  *
- * Works offline — no network required: the manifest requests no
- * permissions, the Java source opens no socket, and the engine never
- * fetches anything. Everything the app runs is inside the APK.
+ * Works offline — no network required for the local legs: the
+ * Java source opens no socket itself and the engine never fetches
+ * anything. Everything the app runs is inside the APK. The
+ * manifest declares exactly one permission, INTERNET (the ruled
+ * sequence's final step, 27 Dec 2026): Android requires it for
+ * any socket use, and the serve child below binds one.
  *
  * The phone is also a local server: after setup succeeds the app
- * starts `node cli/iroh.js serve` (port 8471, local network only)
- * and shows the address on the status line. A laptop on the same
- * Wi-Fi runs `iroh node --server <phone-ip>:8471` and supplies the
- * legs the phone cannot run (Python, C++, IrohScript, BASIC). The
- * server is best-effort: if it fails to start, the status line says
- * so and the local JS legs keep working. Serving is local-network
- * only — no internet is needed, and the server never calls out.
+ * starts `node cli/iroh.js serve` (port 8471, bound to 0.0.0.0
+ * with a per-install token of 64 hex chars, generated on first
+ * launch and kept in the app's private files; serve refuses a
+ * non-loopback bind without a token of at least 32 chars) and
+ * shows the address and token on the status line. A laptop on
+ * the same Wi-Fi runs `iroh node --server <phone-ip>:8471
+ * --token <token>` and supplies the legs the phone cannot run
+ * (Python, C++, IrohScript, BASIC). The server is best-effort:
+ * if it fails to start, the status line says so and the local JS
+ * legs keep working. Serving is local-network only — no internet
+ * is needed, and the server never calls out.
  *
  * Limits, stated honestly: there is no python3 on Android, so the
  * Python, C++, IrohScript and BASIC legs cannot run inside the APK —
@@ -81,8 +89,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the manifest sets allowBackup=false and runs this activity in
  * its own :payload process, and every spawned child already gets
  * HOME pinned to the private files dir (the step-2/3 environment
- * code). INTERNET is deliberately not requested — it is the next
- * step in the ruled order, after this gate.
+ * code). INTERNET landed as the ruled sequence's final step on
+ * 27 Dec 2026 (see the manifest); it is the only permission the
+ * app declares.
  */
 public class MainActivity extends Activity {
 
@@ -229,17 +238,28 @@ public class MainActivity extends Activity {
             }
             File marker = new File(getFilesDir(), "setup-version.txt");
             boolean alreadyDone = false;
+            boolean upgrade = false;
             if (marker.exists()) {
                 try {
-                    String done = new String(
-                            java.nio.file.Files.readAllBytes(marker.toPath()),
+                    String done = new String(readAllBytes(marker),
                             StandardCharsets.UTF_8).trim();
                     alreadyDone = done.equals(version) && nodeBin.canExecute()
                             && new File(irohDir, "cli/iroh.js").exists();
+                    upgrade = !done.isEmpty() && !done.equals(version);
                 } catch (IOException ignored) {
                 }
             }
             if (!alreadyDone) {
+                if (upgrade) {
+                    // Upgrade path (audit AND-03): a plain overlay
+                    // copy would leave files the new payload
+                    // removed or renamed behind as extras, and the
+                    // step-4 gate would then fail the first launch
+                    // with no recovery offered (alreadyDone is
+                    // false on this path). Wipe first, copy
+                    // pristine.
+                    deleteRecursively(irohDir);
+                }
                 if (!nodeBin.exists()) {
                     throw new IOException("libnode.so missing from nativeLibraryDir: " + nodeBin);
                 }
@@ -318,21 +338,57 @@ public class MainActivity extends Activity {
 
     /** Parses the manifest's sha256sum-shaped lines
      * ("<hex> <relative/path>", forward slashes); '#' comments
-     * and blank lines are skipped. Static and Android-free so
-     * the desktop harness can exercise it verbatim (see
-     * harness/GateCheck.java). */
+     * and blank lines are skipped. Strict (audit AND-06): any
+     * other line shape is a hard failure, not a silent skip — a
+     * dropped entry plus its absent file would otherwise pass
+     * the gate together. The hex must be exactly 64 lowercase
+     * hex chars, a path may not repeat, and when the header
+     * carries "# files: N" the parsed count must equal it.
+     * Static and Android-free so the desktop harness can
+     * exercise it verbatim (see harness/GateCheck.java). */
     private static Map<String, String> parsePayloadManifest(InputStream in)
             throws IOException {
         Map<String, String> out = new HashMap<>();
         BufferedReader r = new BufferedReader(
                 new InputStreamReader(in, StandardCharsets.UTF_8));
         String line;
+        int declared = -1;
         while ((line = r.readLine()) != null) {
             line = line.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#")) {
+                if (line.startsWith("# files:")) {
+                    try {
+                        declared = Integer.parseInt(
+                                line.substring("# files:".length()).trim());
+                    } catch (NumberFormatException e) {
+                        throw new IOException(
+                                "malformed payload manifest count line: " + line);
+                    }
+                }
+                continue;
+            }
             int sp = line.indexOf(' ');
-            if (sp <= 0 || sp == line.length() - 1) continue;
-            out.put(line.substring(sp + 1).trim(), line.substring(0, sp));
+            String hex = sp > 0 ? line.substring(0, sp) : "";
+            String path = sp > 0 ? line.substring(sp + 1).trim() : "";
+            if (hex.length() != 64 || path.isEmpty()) {
+                throw new IOException("malformed payload manifest line: " + line);
+            }
+            for (int i = 0; i < hex.length(); i++) {
+                char c = hex.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    throw new IOException(
+                            "malformed payload manifest hash: " + line);
+                }
+            }
+            if (out.put(path, hex) != null) {
+                throw new IOException(
+                        "duplicate payload manifest path: " + path);
+            }
+        }
+        if (declared >= 0 && declared != out.size()) {
+            throw new IOException("payload manifest declares " + declared
+                    + " files but lists " + out.size());
         }
         return out;
     }
@@ -348,12 +404,21 @@ public class MainActivity extends Activity {
         if (manifest.isEmpty()) return "payload manifest is empty";
         if (!root.isDirectory()) return "payload tree missing: " + root;
         Map<String, File> actual = new HashMap<>();
-        collectPayloadFiles(root, "", actual);
+        Set<String> ancestors = new HashSet<>();
+        try {
+            ancestors.add(root.getCanonicalPath());
+        } catch (IOException e) {
+            return "payload tree unreadable: " + root;
+        }
+        collectPayloadFiles(root, "", actual, ancestors);
         List<String> expected = new ArrayList<>(manifest.keySet());
         Collections.sort(expected);
         for (String rel : expected) {
             File f = actual.get(rel);
             if (f == null) return "payload file missing: " + rel;
+            if (!f.isFile()) {
+                return "payload entry is not a regular file: " + rel;
+            }
             String got;
             try {
                 got = sha256Hex(f);
@@ -375,17 +440,37 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    /** Records every file under dir as "relative/path" -> file,
-     * with forward slashes, matching the manifest's paths. */
+    /** Records every entry under dir as "relative/path" -> file,
+     * with forward slashes, matching the manifest's paths.
+     * Symlink discipline (audit AND-05): a directory whose
+     * canonical path is already an ancestor is a cycle — it is
+     * recorded as a single entry (which then fails the regular-
+     * file check in verifyPayload) instead of recursing forever;
+     * non-regular entries (FIFOs, sockets, devices) are recorded
+     * too, so the gate sees them as extras or non-regular files
+     * rather than not seeing them at all. */
     private static void collectPayloadFiles(File dir, String prefix,
-                                            Map<String, File> out) {
+                                            Map<String, File> out, Set<String> ancestors) {
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File k : kids) {
             String rel = prefix.isEmpty() ? k.getName() : prefix + "/" + k.getName();
             if (k.isDirectory()) {
-                collectPayloadFiles(k, rel, out);
-            } else if (k.isFile()) {
+                String canon;
+                try {
+                    canon = k.getCanonicalPath();
+                } catch (IOException e) {
+                    out.put(rel, k);
+                    continue;
+                }
+                if (ancestors.contains(canon)) {
+                    out.put(rel, k);
+                    continue;
+                }
+                Set<String> next = new HashSet<>(ancestors);
+                next.add(canon);
+                collectPayloadFiles(k, rel, out, next);
+            } else {
                 out.put(rel, k);
             }
         }
@@ -417,15 +502,75 @@ public class MainActivity extends Activity {
      * setup(). Best-effort per entry: a file that refuses to
      * delete stays behind, and the re-verification that follows
      * the recovery copy will catch it as an extra or altered
-     * file and fail closed. */
+     * file and fail closed. Symlinks are deleted as links and
+     * never followed (audit AND-05): following one could delete
+     * the contents of a directory outside the payload tree. */
     private static void deleteRecursively(File f) {
-        if (f.isDirectory()) {
+        if (f.isDirectory() && !isSymlink(f)) {
             File[] kids = f.listFiles();
             if (kids != null) {
                 for (File k : kids) deleteRecursively(k);
             }
         }
         f.delete();
+    }
+
+    /** True when f's last path component is a symlink: the
+     * canonical path (every component resolved) differs from
+     * the absolute path built on the canonical parent (last
+     * component unresolved). java.io only — API 24-safe. */
+    private static boolean isSymlink(File f) {
+        try {
+            File parent = f.getParentFile();
+            if (parent == null) return false;
+            File abs = new File(parent.getCanonicalFile(), f.getName());
+            return !abs.getAbsolutePath().equals(f.getCanonicalPath());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Reads a whole small file's bytes (the setup marker).
+     * java.io only: java.nio.file.Files is API 26+ on Android
+     * and this app's floor is API 24 (audit AND-02). */
+    private static byte[] readAllBytes(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    /** The per-install serve token: 64 lowercase hex chars from
+     * SecureRandom (256 bits), generated on first use and kept in
+     * serve-token.txt in the app's private files dir. serve
+     * requires a token of at least 32 chars for the non-loopback
+     * bind the laptop flow needs (audit AND-01). A stored token
+     * that is missing or short is (re)generated. The token is
+     * shown on the status line: the phone's owner reads it there
+     * and types it into the laptop's --token flag — the screen is
+     * the pairing channel. */
+    private String serveToken() throws IOException {
+        File f = new File(getFilesDir(), "serve-token.txt");
+        if (f.exists()) {
+            String t = new String(readAllBytes(f),
+                    StandardCharsets.UTF_8).trim();
+            if (t.length() >= 32) return t;
+        }
+        byte[] raw = new byte[32];
+        new java.security.SecureRandom().nextBytes(raw);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : raw) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        String token = sb.toString();
+        try (OutputStream out = new FileOutputStream(f)) {
+            out.write(token.getBytes(StandardCharsets.UTF_8));
+        }
+        return token;
     }
 
     /** Start `iroh serve` in the background and show its address on
@@ -436,12 +581,27 @@ public class MainActivity extends Activity {
      * unavailable and the app keeps working locally. */
     private void startServer() {
         try {
+            String token = serveToken();
             List<String> cmd = new ArrayList<>();
             cmd.add(nodeBin.getAbsolutePath());
+            // Hardening step 3 parity (audit AND-04): the serve
+            // child gets the same V8 old-space cap as every other
+            // node this app spawns.
+            cmd.add("--max-old-space-size=" + NODE_MAX_OLD_SPACE_MB);
             cmd.add(new File(irohDir, "cli/iroh.js").getAbsolutePath());
             cmd.add("serve");
+            // Audit AND-01: --host and --token are what make the
+            // documented laptop flow real. serve's default bind
+            // is loopback, and it refuses any non-loopback bind
+            // without a token of at least 32 chars — passing only
+            // --port left the server loopback-only while the
+            // status line below advertised the first LAN address.
+            cmd.add("--host");
+            cmd.add("0.0.0.0");
             cmd.add("--port");
             cmd.add(String.valueOf(SERVER_PORT));
+            cmd.add("--token");
+            cmd.add(token);
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(irohDir);
             pb.redirectInput(ProcessBuilder.Redirect.PIPE);
@@ -497,7 +657,8 @@ public class MainActivity extends Activity {
                                 shown = addresses.getString(0);
                             }
                             if (shown != null) {
-                                serverStatus = " · Server on " + shown + ":" + port;
+                                serverStatus = " · Server on " + shown + ":" + port
+                                        + " · token " + token;
                                 updateStatus();
                                 found = true;
                             }
@@ -517,7 +678,10 @@ public class MainActivity extends Activity {
             }
             if (!found) {
                 try {
-                    serverProcess.destroyForcibly();
+                    // destroy(), not destroyForcibly(): the
+                    // latter is API 26+ and this app's floor is
+                    // API 24 (audit AND-02).
+                    serverProcess.destroy();
                 } catch (Exception ignored) {
                 }
                 serverStatus = " · Server unavailable (local legs still work)";
@@ -712,6 +876,26 @@ public class MainActivity extends Activity {
      * Tree kill (25 Dec): the timeout path walks /proc and
      * kills the run's whole process tree before the reader is
      * stopped — see killProcessTree. */
+    /** API 24-safe bounded wait (audit AND-02):
+     * Process.waitFor(long, TimeUnit) is API 26+ on Android; on
+     * the 24/25 floor it throws NoSuchMethodError — an Error,
+     * escaping the catch (Exception) blocks — on the hot path
+     * of every run. Polls exitValue() instead; 50 ms granularity
+     * against a 30 s deadline costs nothing that matters. */
+    private static boolean waitForTimeout(Process p, long seconds)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + seconds * 1000L;
+        while (true) {
+            try {
+                p.exitValue();
+                return true;
+            } catch (IllegalThreadStateException e) {
+                if (System.currentTimeMillis() >= deadline) return false;
+                Thread.sleep(50);
+            }
+        }
+    }
+
     private RunResult runBounded(Process p) throws InterruptedException {
         RUN_GUARD.acquire();
         try {
@@ -736,7 +920,7 @@ public class MainActivity extends Activity {
         reader.setDaemon(true);
         reader.start();
         RunResult r = new RunResult();
-        if (!p.waitFor(RUN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        if (!waitForTimeout(p, RUN_TIMEOUT_SECONDS)) {
             killProcessTree(p, beforeSnapshot);
             r.timedOut = true;
             // Short grace for the reader to drain what the dying
@@ -1045,7 +1229,7 @@ public class MainActivity extends Activity {
         return -1;
     }
 
-    /** Kills p on the timeout path. destroyForcibly() kills only
+    /** Kills p on the timeout path. destroy() kills only
      * the node pid itself; any children the program spawned
      * survive the timeout — a known residual limit, stated rather
      * than hidden.
@@ -1075,7 +1259,16 @@ public class MainActivity extends Activity {
      * the app's own process group, so a group kill would kill
      * the app.) */
     private static void killProcess(Process p) {
-        p.destroyForcibly();
+        // destroy(), not destroyForcibly() (27 Dec 2026, audit
+        // AND-02): destroyForcibly is API 26+ on Android, and on
+        // this app's API 24/25 floor the call would throw
+        // NoSuchMethodError — an Error, escaping the surrounding
+        // catch (Exception) blocks — the first time a program
+        // timed out there. destroy() is the API-1 floor, is what
+        // onDestroy already uses for the server process, and the
+        // /proc tree walk in killProcessTree does the real tree
+        // work before this floor is reached.
+        p.destroy();
     }
 
     /** Reads `in` into `sb` until EOF, appending incrementally

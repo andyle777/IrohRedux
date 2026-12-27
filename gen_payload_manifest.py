@@ -43,6 +43,16 @@ OUT = os.path.join(ASSETS, "payload-manifest.sha256")
 
 
 def main():
+    # GEN-01 (27 Dec 2026 audit): a missing payload dir used to
+    # produce a valid-looking "# files: 0" manifest and exit 0,
+    # silently overwriting the good manifest next to it. The
+    # payload is a staging product (stage_payload.sh); if it is
+    # not there, that is a build error, not an empty payload.
+    if not os.path.isdir(PAYLOAD):
+        print("error: payload dir not found: %s" % PAYLOAD, file=sys.stderr)
+        print("stage the payload first (stage_payload.sh), then re-run.",
+              file=sys.stderr)
+        return 1
     entries = []
     for dirpath, dirnames, filenames in os.walk(PAYLOAD):
         dirnames.sort()
@@ -54,6 +64,9 @@ def main():
                 for chunk in iter(lambda: f.read(65536), b""):
                     h.update(chunk)
             entries.append((rel, h.hexdigest()))
+    if not entries:
+        print("error: payload dir is empty: %s" % PAYLOAD, file=sys.stderr)
+        return 1
     entries.sort()
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# IrohRedux payload manifest - generated at build time by\n")

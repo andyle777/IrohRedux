@@ -72,7 +72,11 @@ function inspectSource(code) {
   try {
     ast = parse(code);
   } catch (e) {
-    return null;
+    try {
+      ast = parse(code, { sourceType: "module" });
+    } catch (e2) {
+      return null;
+    }
   }
   let statements = 0;
   let blindSpots = 0;
@@ -431,16 +435,20 @@ export function analyze(events, options) {
   for (let ii = 0; ii < reachableList.length; ++ii) {
     if (!firedSet[reachableList[ii]]) missingCategories.push(reachableList[ii]);
   }
+  let firedReachable = 0;
+  for (let ii = 0; ii < firedCategories.length; ++ii) {
+    if (reachableSet[firedCategories[ii]]) firedReachable += 1;
+  }
   let coverage = {
-    fired: firedCategories.length,
+    fired: firedReachable,
     reachable: reachableList.length,
     total: totalCategories,
     value: reachableList.length > 0
-      ? Math.round((firedCategories.length / reachableList.length) * 10000) / 10000
+      ? Math.round((firedReachable / reachableList.length) * 10000) / 10000
       : 0,
     firedCategories: firedCategories,
     missingCategories: missingCategories,
-    note: firedCategories.length + " of " + reachableList.length + " reachable for a " + language +
+    note: firedReachable + " of " + reachableList.length + " reachable for a " + language +
       " trace (" + totalCategories + " exist in the model). Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
   };
 
@@ -543,7 +551,7 @@ export function analyzeTrace(code, options) {
   let out = withProgramOutputOnStderr(function() {
     return iroh.trace(code, options);
   });
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
 }
@@ -557,7 +565,7 @@ export function analyzeTrace(code, options) {
 export function analyzeTraceAsync(code, options) {
   options = options || {};
   let iroh = this;
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return withProgramOutputOnStderrAsync(function() {
     return iroh.traceAsync(code, options);
@@ -571,7 +579,7 @@ export function analyzeTraceAsync(code, options) {
 export function analyzeModule(code, options) {
   options = options || {};
   let iroh = this;
-  let analyzeOptions = options.analyze || {};
+  let analyzeOptions = Object.assign({}, options.analyze);
   if (analyzeOptions.source === void 0) analyzeOptions.source = code;
   return iroh.traceModule(code, options).then(function(out) {
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };

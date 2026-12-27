@@ -16566,7 +16566,11 @@ var iroh = (function () {
     try {
       ast = parse$1(code);
     } catch (e) {
-      return null;
+      try {
+        ast = parse$1(code, { sourceType: "module" });
+      } catch (e2) {
+        return null;
+      }
     }
     var statements = 0;
     var blindSpots = 0;
@@ -16925,16 +16929,20 @@ var iroh = (function () {
     for (var ii$11 = 0; ii$11 < reachableList.length; ++ii$11) {
       if (!firedSet[reachableList[ii$11]]) { missingCategories.push(reachableList[ii$11]); }
     }
+    var firedReachable = 0;
+    for (var ii$12 = 0; ii$12 < firedCategories.length; ++ii$12) {
+      if (reachableSet[firedCategories[ii$12]]) { firedReachable += 1; }
+    }
     var coverage = {
-      fired: firedCategories.length,
+      fired: firedReachable,
       reachable: reachableList.length,
       total: totalCategories,
       value: reachableList.length > 0
-        ? Math.round((firedCategories.length / reachableList.length) * 10000) / 10000
+        ? Math.round((firedReachable / reachableList.length) * 10000) / 10000
         : 0,
       firedCategories: firedCategories,
       missingCategories: missingCategories,
-      note: firedCategories.length + " of " + reachableList.length + " reachable for a " + language +
+      note: firedReachable + " of " + reachableList.length + " reachable for a " + language +
         " trace (" + totalCategories + " exist in the model). Assumes an unfiltered trace (events: ALL). A trace collected with an events filter scores the filter, not the toolkit.",
     };
 
@@ -16944,16 +16952,16 @@ var iroh = (function () {
     // spots = known uninstrumented constructs found in the source, when
     // the source was given.
     var hashSet = {};
-    for (var ii$12 = 0; ii$12 < events.length; ++ii$12) {
-      if (typeof events[ii$12].hash === "number") { hashSet[events[ii$12].hash] = true; }
+    for (var ii$13 = 0; ii$13 < events.length; ++ii$13) {
+      if (typeof events[ii$13].hash === "number") { hashSet[events[ii$13].hash] = true; }
     }
     var observedRegions = Object.keys(hashSet).length;
     var missingRegions = 0;
-    for (var ii$13 = 0; ii$13 < testHashes.length; ++ii$13) {
-      if (!loopEnters[String(loopTests[testHashes[ii$13]].hash)]) { missingRegions += 1; }
+    for (var ii$14 = 0; ii$14 < testHashes.length; ++ii$14) {
+      if (!loopEnters[String(loopTests[testHashes[ii$14]].hash)]) { missingRegions += 1; }
     }
-    for (var ii$14 = 0; ii$14 < ifHashes.length; ++ii$14) {
-      var g$4 = ifTests[ifHashes[ii$14]];
+    for (var ii$15 = 0; ii$15 < ifHashes.length; ++ii$15) {
+      var g$4 = ifTests[ifHashes[ii$15]];
       var t = 0;
       var f = 0;
       for (var jj$3 = 0; jj$3 < g$4.events.length; ++jj$3) {
@@ -17006,8 +17014,8 @@ var iroh = (function () {
 
     var warnings = 0;
     var infos = 0;
-    for (var ii$15 = 0; ii$15 < findings.length; ++ii$15) {
-      if (findings[ii$15].severity === "warning") { warnings += 1; }
+    for (var ii$16 = 0; ii$16 < findings.length; ++ii$16) {
+      if (findings[ii$16].severity === "warning") { warnings += 1; }
       else { infos += 1; }
     }
     var summary = {
@@ -17037,7 +17045,7 @@ var iroh = (function () {
     var out = withProgramOutputOnStderr(function() {
       return iroh.trace(code, options);
     });
-    var analyzeOptions = options.analyze || {};
+    var analyzeOptions = Object.assign({}, options.analyze);
     if (analyzeOptions.source === void 0) { analyzeOptions.source = code; }
     return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
   }
@@ -17051,7 +17059,7 @@ var iroh = (function () {
   function analyzeTraceAsync(code, options) {
     options = options || {};
     var iroh = this;
-    var analyzeOptions = options.analyze || {};
+    var analyzeOptions = Object.assign({}, options.analyze);
     if (analyzeOptions.source === void 0) { analyzeOptions.source = code; }
     return withProgramOutputOnStderrAsync(function() {
       return iroh.traceAsync(code, options);
@@ -17065,7 +17073,7 @@ var iroh = (function () {
   function analyzeModule(code, options) {
     options = options || {};
     var iroh = this;
-    var analyzeOptions = options.analyze || {};
+    var analyzeOptions = Object.assign({}, options.analyze);
     if (analyzeOptions.source === void 0) { analyzeOptions.source = code; }
     return iroh.traceModule(code, options).then(function(out) {
       return { events: out.events, result: out.result, analysis: analyze(out.events, analyzeOptions) };
@@ -17125,7 +17133,11 @@ var iroh = (function () {
     for (var ii = 0; ii < events.length; ++ii) {
       if (events[ii].category) { fired[events[ii].category] = true; }
     }
-    var firedCount = Object.keys(fired).length;
+    var firedCount = 0;
+    var firedKeys = Object.keys(fired);
+    for (var ii$1 = 0; ii$1 < firedKeys.length; ++ii$1) {
+      if (reachableList.indexOf(firedKeys[ii$1]) !== -1) { firedCount += 1; }
+    }
     var coverage = reachableList.length > 0
       ? Math.round((firedCount / reachableList.length) * 10000) / 10000
       : 0;
@@ -17625,11 +17637,14 @@ var iroh = (function () {
       },
     };
 
-    var beforeTruncated = typeof beforeSummary.findingsTruncated === "number"
-      ? beforeSummary.findingsTruncated : 0;
-    var afterTruncated = typeof afterSummary.findingsTruncated === "number"
-      ? afterSummary.findingsTruncated : 0;
-    var complete = beforeTruncated === 0 && afterTruncated === 0;
+    var beforeKnown = typeof beforeSummary.findingsTruncated === "number";
+    var afterKnown = typeof afterSummary.findingsTruncated === "number";
+    var beforeTruncated = beforeKnown ? beforeSummary.findingsTruncated : 0;
+    var afterTruncated = afterKnown ? afterSummary.findingsTruncated : 0;
+    // Absent is not zero: a scan that does not say whether it was
+    // truncated is unknown, and unknown never reads as complete.
+    var complete = beforeKnown && afterKnown &&
+      beforeTruncated === 0 && afterTruncated === 0;
 
     var resolvedWarnings = 0;
     var resolvedInfos = 0;
@@ -17648,9 +17663,28 @@ var iroh = (function () {
       if (persistent[ii].changed) { changedPersistent += 1; }
     }
 
+    // A persistent finding whose numeric evidence grew got worse even
+    // though nothing was introduced or resolved: count it against the
+    // verdict (and a shrinking one in its favour), or a finding that
+    // worsens a thousandfold would read as merely "mixed".
+    var persistentScore = 0;
+    for (ii = 0; ii < persistent.length; ++ii) {
+      if (!persistent[ii].changed) { continue; }
+      var fields = Object.keys(persistent[ii].evidenceDelta);
+      var net = 0;
+      for (var ff = 0; ff < fields.length; ++ff) {
+        net += persistent[ii].evidenceDelta[fields[ff]].delta;
+      }
+      var weight = persistent[ii].severity === "warning" ? 2 : 1;
+      // Only worsening counts: a shrinking persistent finding is a
+      // wash by the suite's pinned semantics (evidence movement
+      // without resolution is "mixed", never an improvement).
+      if (net > 0) { persistentScore -= weight; }
+    }
+
     var movement = resolved.length + introduced.length + changedPersistent;
     var verdictScore = 2 * (resolvedWarnings - introducedWarnings) +
-      (resolvedInfos - introducedInfos);
+      (resolvedInfos - introducedInfos) + persistentScore;
     var verdict;
     if (movement === 0) { verdict = "unchanged"; }
     else if (verdictScore > 0) { verdict = "improved"; }
@@ -17672,7 +17706,12 @@ var iroh = (function () {
       complete: complete,
       verdict: verdict,
     };
-    if (!complete) {
+    if (!complete && (!beforeKnown || !afterKnown)) {
+      doc.note =
+        "At least one scan does not record whether it was truncated " +
+        "by the maxFindings cap (summary.findingsTruncated absent), " +
+        "so this diff cannot be read as complete.";
+    } else if (!complete) {
       doc.note =
         "One of the scans was truncated by the maxFindings cap " +
         "(before dropped " + beforeTruncated + ", after dropped " +
@@ -26885,6 +26924,7 @@ var iroh = (function () {
     var lines = [];
     var indentLevel = 0;
     var needsPymod = false;
+    var needsDiv = false;
     var usedBuiltins = {};
     function indentStr() { return "  ".repeat(indentLevel); }
     function emitLine(text) { lines.push(indentStr() + text); }
@@ -26907,7 +26947,10 @@ var iroh = (function () {
       } else if (node.node === "Name") {
         out = node.name;
       } else if (node.node === "BinOp") {
-        if (node.op === "MOD") {
+        if (node.op === "DIV") {
+          needsDiv = true;
+          out = "__iroh_div(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
+        } else if (node.op === "MOD") {
           needsPymod = true;
           out = "__iroh_pymod(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
         } else {
@@ -26916,6 +26959,7 @@ var iroh = (function () {
           out = expr(node.left, prec) + " " + map[node.op] + " " + expr(node.right, prec + 1);
         }
       } else if (node.node === "UnaryOp") {
+        if (node.op !== "NOT" && node.op !== "NEG") { throw compileError("unary operator '" + node.op + "' is not in the v1 scope"); }
         out = (node.op === "NOT" ? "!" : "-") + expr(node.operand, 6);
       } else if (node.node === "Call") {
         var calleeText = expr(node.callee, 7);
@@ -27040,8 +27084,12 @@ var iroh = (function () {
       if (defs.length > 0 && rest.length > 0) { lines.push(""); }
       for (var ii$2 = 0; ii$2 < rest.length; ++ii$2) { stmt(rest[ii$2]); }
       var header = [];
+      if (needsDiv) {
+        header.push("function __iroh_div(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: division by zero\"); return a / b; }");
+        header.push("");
+      }
       if (needsPymod) {
-        header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
+        header.push("function __iroh_pymod(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: modulo by zero\"); return ((a % b) + b) % b; }");
         header.push("");
       }
       var emittedBuiltins = [];

@@ -32,6 +32,7 @@ SIGNATURES = [
     "private static void collectPayloadFiles(File dir, String prefix,",
     "private static String sha256Hex(File f) throws IOException {",
     "private static void deleteRecursively(File f) {",
+    "private static boolean isSymlink(File f) {",
 ]
 
 IMPORTS = """import java.io.BufferedReader;
@@ -46,8 +47,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 """
 
 

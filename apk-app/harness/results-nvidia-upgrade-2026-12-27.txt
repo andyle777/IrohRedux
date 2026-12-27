@@ -1,0 +1,25 @@
+IrohRedux APK harness — NVIDIA-skills upgrade programme, 27 Dec 2026
+Tree: fresh master 797f3abf + programme changes (Android fixes
+AND-01..AND-08, CLM-01, GEN-01; Phase 4 INTERNET permission).
+
+javac, both variants (server + plain), against android-34
+android.jar with a stub R class:
+  exit 0, no errors (both variants)
+
+GateCheck (regenerated GateExtract; the two variants' gate blocks
+verified byte-identical before extraction):
+  6/6 PASS — real payload verifies; flipped byte caught; deleted
+  file caught; rogue extra file caught; altered hash caught;
+  empty manifest caught.
+
+StrictCheck (new driver for AND-06 strict manifest parsing):
+  6/6 PASS — malformed line refused; short hash refused; uppercase
+  hash refused; duplicate path refused; count mismatch refused;
+  valid manifest parses.
+
+GEN-01 (gen_payload_manifest.py with no staged payload):
+  exit 1, error on stderr, existing payload-manifest.sha256
+  byte-identical before/after (sha256 b4aac8b5…).
+
+Not run from this VM: on-device install/launch (installing is
+Andy's action), Windows build.

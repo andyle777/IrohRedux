@@ -14,28 +14,66 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class GateExtract {
 
     /** Parses the manifest's sha256sum-shaped lines
      * ("<hex> <relative/path>", forward slashes); '#' comments
-     * and blank lines are skipped. Static and Android-free so
-     * the desktop harness can exercise it verbatim (see
-     * harness/GateCheck.java). */
+     * and blank lines are skipped. Strict (audit AND-06): any
+     * other line shape is a hard failure, not a silent skip — a
+     * dropped entry plus its absent file would otherwise pass
+     * the gate together. The hex must be exactly 64 lowercase
+     * hex chars, a path may not repeat, and when the header
+     * carries "# files: N" the parsed count must equal it.
+     * Static and Android-free so the desktop harness can
+     * exercise it verbatim (see harness/GateCheck.java). */
     static Map<String, String> parsePayloadManifest(InputStream in)
             throws IOException {
         Map<String, String> out = new HashMap<>();
         BufferedReader r = new BufferedReader(
                 new InputStreamReader(in, StandardCharsets.UTF_8));
         String line;
+        int declared = -1;
         while ((line = r.readLine()) != null) {
             line = line.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#")) {
+                if (line.startsWith("# files:")) {
+                    try {
+                        declared = Integer.parseInt(
+                                line.substring("# files:".length()).trim());
+                    } catch (NumberFormatException e) {
+                        throw new IOException(
+                                "malformed payload manifest count line: " + line);
+                    }
+                }
+                continue;
+            }
             int sp = line.indexOf(' ');
-            if (sp <= 0 || sp == line.length() - 1) continue;
-            out.put(line.substring(sp + 1).trim(), line.substring(0, sp));
+            String hex = sp > 0 ? line.substring(0, sp) : "";
+            String path = sp > 0 ? line.substring(sp + 1).trim() : "";
+            if (hex.length() != 64 || path.isEmpty()) {
+                throw new IOException("malformed payload manifest line: " + line);
+            }
+            for (int i = 0; i < hex.length(); i++) {
+                char c = hex.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    throw new IOException(
+                            "malformed payload manifest hash: " + line);
+                }
+            }
+            if (out.put(path, hex) != null) {
+                throw new IOException(
+                        "duplicate payload manifest path: " + path);
+            }
+        }
+        if (declared >= 0 && declared != out.size()) {
+            throw new IOException("payload manifest declares " + declared
+                    + " files but lists " + out.size());
         }
         return out;
     }
@@ -51,12 +89,21 @@ public class GateExtract {
         if (manifest.isEmpty()) return "payload manifest is empty";
         if (!root.isDirectory()) return "payload tree missing: " + root;
         Map<String, File> actual = new HashMap<>();
-        collectPayloadFiles(root, "", actual);
+        Set<String> ancestors = new HashSet<>();
+        try {
+            ancestors.add(root.getCanonicalPath());
+        } catch (IOException e) {
+            return "payload tree unreadable: " + root;
+        }
+        collectPayloadFiles(root, "", actual, ancestors);
         List<String> expected = new ArrayList<>(manifest.keySet());
         Collections.sort(expected);
         for (String rel : expected) {
             File f = actual.get(rel);
             if (f == null) return "payload file missing: " + rel;
+            if (!f.isFile()) {
+                return "payload entry is not a regular file: " + rel;
+            }
             String got;
             try {
                 got = sha256Hex(f);
@@ -78,17 +125,37 @@ public class GateExtract {
         return null;
     }
 
-    /** Records every file under dir as "relative/path" -> file,
-     * with forward slashes, matching the manifest's paths. */
+    /** Records every entry under dir as "relative/path" -> file,
+     * with forward slashes, matching the manifest's paths.
+     * Symlink discipline (audit AND-05): a directory whose
+     * canonical path is already an ancestor is a cycle — it is
+     * recorded as a single entry (which then fails the regular-
+     * file check in verifyPayload) instead of recursing forever;
+     * non-regular entries (FIFOs, sockets, devices) are recorded
+     * too, so the gate sees them as extras or non-regular files
+     * rather than not seeing them at all. */
     static void collectPayloadFiles(File dir, String prefix,
-                                            Map<String, File> out) {
+                                            Map<String, File> out, Set<String> ancestors) {
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File k : kids) {
             String rel = prefix.isEmpty() ? k.getName() : prefix + "/" + k.getName();
             if (k.isDirectory()) {
-                collectPayloadFiles(k, rel, out);
-            } else if (k.isFile()) {
+                String canon;
+                try {
+                    canon = k.getCanonicalPath();
+                } catch (IOException e) {
+                    out.put(rel, k);
+                    continue;
+                }
+                if (ancestors.contains(canon)) {
+                    out.put(rel, k);
+                    continue;
+                }
+                Set<String> next = new HashSet<>(ancestors);
+                next.add(canon);
+                collectPayloadFiles(k, rel, out, next);
+            } else {
                 out.put(rel, k);
             }
         }
@@ -120,15 +187,32 @@ public class GateExtract {
      * setup(). Best-effort per entry: a file that refuses to
      * delete stays behind, and the re-verification that follows
      * the recovery copy will catch it as an extra or altered
-     * file and fail closed. */
+     * file and fail closed. Symlinks are deleted as links and
+     * never followed (audit AND-05): following one could delete
+     * the contents of a directory outside the payload tree. */
     static void deleteRecursively(File f) {
-        if (f.isDirectory()) {
+        if (f.isDirectory() && !isSymlink(f)) {
             File[] kids = f.listFiles();
             if (kids != null) {
                 for (File k : kids) deleteRecursively(k);
             }
         }
         f.delete();
+    }
+
+    /** True when f's last path component is a symlink: the
+     * canonical path (every component resolved) differs from
+     * the absolute path built on the canonical parent (last
+     * component unresolved). java.io only — API 24-safe. */
+    static boolean isSymlink(File f) {
+        try {
+            File parent = f.getParentFile();
+            if (parent == null) return false;
+            File abs = new File(parent.getCanonicalFile(), f.getName());
+            return !abs.getAbsolutePath().equals(f.getCanonicalPath());
+        } catch (IOException e) {
+            return false;
+        }
     }
 
 }

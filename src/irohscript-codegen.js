@@ -91,6 +91,7 @@ function makeCodegenEmitter() {
   let lines = [];
   let indentLevel = 0;
   let needsPymod = false;
+  let needsDiv = false;
   let usedBuiltins = {};
   function indentStr() { return "  ".repeat(indentLevel); }
   function emitLine(text) { lines.push(indentStr() + text); }
@@ -113,7 +114,10 @@ function makeCodegenEmitter() {
     } else if (node.node === "Name") {
       out = node.name;
     } else if (node.node === "BinOp") {
-      if (node.op === "MOD") {
+      if (node.op === "DIV") {
+        needsDiv = true;
+        out = "__iroh_div(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
+      } else if (node.op === "MOD") {
         needsPymod = true;
         out = "__iroh_pymod(" + expr(node.left, 7) + ", " + expr(node.right, 7) + ")";
       } else {
@@ -122,6 +126,7 @@ function makeCodegenEmitter() {
         out = expr(node.left, prec) + " " + map[node.op] + " " + expr(node.right, prec + 1);
       }
     } else if (node.node === "UnaryOp") {
+      if (node.op !== "NOT" && node.op !== "NEG") throw compileError("unary operator '" + node.op + "' is not in the v1 scope");
       out = (node.op === "NOT" ? "!" : "-") + expr(node.operand, 6);
     } else if (node.node === "Call") {
       let calleeText = expr(node.callee, 7);
@@ -246,8 +251,12 @@ function makeCodegenEmitter() {
     if (defs.length > 0 && rest.length > 0) lines.push("");
     for (let ii = 0; ii < rest.length; ++ii) stmt(rest[ii]);
     let header = [];
+    if (needsDiv) {
+      header.push("function __iroh_div(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: division by zero\"); return a / b; }");
+      header.push("");
+    }
     if (needsPymod) {
-      header.push("function __iroh_pymod(a, b) { return ((a % b) + b) % b; }");
+      header.push("function __iroh_pymod(a, b) { if (b === 0) throw new Error(\"ZeroDivisionError: modulo by zero\"); return ((a % b) + b) % b; }");
       header.push("");
     }
     let emittedBuiltins = [];

@@ -247,3 +247,20 @@ test("compileIrohscript: builtin valid inputs still compute, matching the interp
   assert.equal(mod.FPow(-2, 3), -8);
   assert.equal(mod.FPow(0, 0), 1);
 });
+
+// NVIDIA-upgrade programme (27 Dec 2026): div/mod-by-zero parity with
+// the interpreter, which raises instead of returning Infinity/NaN.
+test("compileIrohscript: division by zero throws like the interpreter", async () => {
+  let mod = await importCompiled(
+    "FUNCTION Div(a, b)\n    RETURN a / b\nEND FUNCTION\n"
+  );
+  assert.equal(mod.Div(10, 2), 5);
+  assert.throws(() => mod.Div(1, 0), /ZeroDivisionError/);
+});
+test("compileIrohscript: modulo by zero throws like the interpreter", async () => {
+  let mod = await importCompiled(
+    "FUNCTION Mod(a, b)\n    RETURN a % b\nEND FUNCTION\n"
+  );
+  assert.equal(mod.Mod(10, 3), 1);
+  assert.throws(() => mod.Mod(1, 0), /ZeroDivisionError/);
+});

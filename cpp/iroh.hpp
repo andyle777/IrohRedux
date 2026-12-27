@@ -356,12 +356,13 @@ class Client {
   Trace run(const std::string& code, const std::vector<std::string>& events = {}) {
     std::string tmp = write_temp_file(code);
     try {
-      return run_cli(tmp, events);
+      Trace trace = run_cli(tmp, events);
+      std::remove(tmp.c_str());
+      return trace;
     } catch (...) {
       std::remove(tmp.c_str());
       throw;
     }
-    std::remove(tmp.c_str());
   }
 
   Trace run_file(const std::string& path, const std::vector<std::string>& events = {}) {

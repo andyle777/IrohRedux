@@ -6,8 +6,13 @@
          the engine payload and user programs; nothing in them is
          backup material), and the payload-hosting activity runs
          in its own :payload process, separate from the app's
-         default process. No INTERNET permission: that is the
-         next step in the ruled order, after the step-4 gate. -->
+         default process. -->
+    <!-- Ruled sequence, final step (27 Dec 2026): INTERNET is the
+         only permission this app declares. The serve runtime binds
+         and connects sockets; Android requires the permission for
+         any socket use, loopback included. Every other permission
+         stays unrequested. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:allowBackup="false"
         android:extractNativeLibs="true"

@@ -228,11 +228,14 @@ export function diffScans(before, after) {
     },
   };
 
-  let beforeTruncated = typeof beforeSummary.findingsTruncated === "number"
-    ? beforeSummary.findingsTruncated : 0;
-  let afterTruncated = typeof afterSummary.findingsTruncated === "number"
-    ? afterSummary.findingsTruncated : 0;
-  let complete = beforeTruncated === 0 && afterTruncated === 0;
+  let beforeKnown = typeof beforeSummary.findingsTruncated === "number";
+  let afterKnown = typeof afterSummary.findingsTruncated === "number";
+  let beforeTruncated = beforeKnown ? beforeSummary.findingsTruncated : 0;
+  let afterTruncated = afterKnown ? afterSummary.findingsTruncated : 0;
+  // Absent is not zero: a scan that does not say whether it was
+  // truncated is unknown, and unknown never reads as complete.
+  let complete = beforeKnown && afterKnown &&
+    beforeTruncated === 0 && afterTruncated === 0;
 
   let resolvedWarnings = 0;
   let resolvedInfos = 0;
@@ -251,9 +254,28 @@ export function diffScans(before, after) {
     if (persistent[ii].changed) changedPersistent += 1;
   }
 
+  // A persistent finding whose numeric evidence grew got worse even
+  // though nothing was introduced or resolved: count it against the
+  // verdict (and a shrinking one in its favour), or a finding that
+  // worsens a thousandfold would read as merely "mixed".
+  let persistentScore = 0;
+  for (ii = 0; ii < persistent.length; ++ii) {
+    if (!persistent[ii].changed) continue;
+    let fields = Object.keys(persistent[ii].evidenceDelta);
+    let net = 0;
+    for (let ff = 0; ff < fields.length; ++ff) {
+      net += persistent[ii].evidenceDelta[fields[ff]].delta;
+    }
+    let weight = persistent[ii].severity === "warning" ? 2 : 1;
+    // Only worsening counts: a shrinking persistent finding is a
+    // wash by the suite's pinned semantics (evidence movement
+    // without resolution is "mixed", never an improvement).
+    if (net > 0) persistentScore -= weight;
+  }
+
   let movement = resolved.length + introduced.length + changedPersistent;
   let verdictScore = 2 * (resolvedWarnings - introducedWarnings) +
-    (resolvedInfos - introducedInfos);
+    (resolvedInfos - introducedInfos) + persistentScore;
   let verdict;
   if (movement === 0) verdict = "unchanged";
   else if (verdictScore > 0) verdict = "improved";
@@ -275,7 +297,12 @@ export function diffScans(before, after) {
     complete: complete,
     verdict: verdict,
   };
-  if (!complete) {
+  if (!complete && (!beforeKnown || !afterKnown)) {
+    doc.note =
+      "At least one scan does not record whether it was truncated " +
+      "by the maxFindings cap (summary.findingsTruncated absent), " +
+      "so this diff cannot be read as complete.";
+  } else if (!complete) {
     doc.note =
       "One of the scans was truncated by the maxFindings cap " +
       "(before dropped " + beforeTruncated + ", after dropped " +

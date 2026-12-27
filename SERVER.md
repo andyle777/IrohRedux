@@ -78,7 +78,8 @@ iroh node --server 192.168.1.5:8471 [--token T]
 The node registers the legs this machine can run, long-polls for
 jobs, runs each leg with the local CLI, and posts the result back.
 It runs until killed (SIGINT/SIGTERM stop it cleanly). The node id
-is `hostname-pid`, so two nodes never collide.
+is `hostname-pid-<randomUUID>`, regenerated at each registration,
+so two nodes never collide.
 
 Reconnect behaviour:
 
@@ -189,7 +190,7 @@ registered nodes and their legs.
 {"code":"def add(a, b):\n    return a + b\n\nprint(add(2, 3))\n",
  "report":{"ok":true,"from":"javascript","to":"python","staticOnly":false,
   "clean":[],"assumptions":[],"unsupported":[],"notes":[]},
- "ranOn":"local"}
+ "ranOn":"local","language":"javascript"}
 ```
 
 The report is the translate report the engine already produces
@@ -209,13 +210,21 @@ GET /jobs?node=laptop-1234
   -> {"job":{"id":"...","operation":"trace","language":"python","code":"...",
              "events":"ALL","from":null,"to":null,"includeEvents":null}}
 
-POST /jobs/<id>/result  {"result":{...leg result...}}  -> {"ok":true,"id":"..."}
-POST /jobs/<id>/error   {"error":{...}}                -> {"ok":true,"id":"..."}
+POST /jobs/<id>/result  {"lease":"...","result":{...leg result...}}  -> {"ok":true,"id":"..."}
+POST /jobs/<id>/error   {"lease":"...","error":{...}}                -> {"ok":true,"id":"..."}
+GET /heartbeat?node=<id>  -> {"ok":true}
 ```
+
+Worker sessions and leases: registration returns a session id; the
+node sends it as the `x-iroh-session` header on its polls and
+result/error posts. Each job carries a per-job `lease`, which the
+node must echo in the result/error body — a post with the wrong
+session or lease is refused (403). While a job runs, the node also
+pings `GET /heartbeat` so the server knows it is alive mid-job.
 
 The long-poll hold is 25 s; the hold itself is the heartbeat — a
 node that polls every 25 s is alive, one that stops is pruned
-after 30 s, and its in-flight jobs fail at once (503 "node
+after 30 s, and its in-flight jobs fail at once (504 "node
 disconnected") instead of hanging until the 120 s request timeout.
 
 ## How delegation picks a node

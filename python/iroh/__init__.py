@@ -92,6 +92,10 @@ def _run_cli(args, code, want_scan=False):
             text=True,
             timeout=60,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise TraceError(
+            f"iroh CLI timed out after {exc.timeout} seconds."
+        ) from exc
     except FileNotFoundError as exc:
         raise TraceError(
             f"Could not run Node ({_node()!r}): {exc}. "
@@ -107,6 +111,11 @@ def _run_cli(args, code, want_scan=False):
             item = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(item, dict):
+            raise TraceError(
+                f"iroh CLI emitted a non-object JSON line: {line.strip()[:200]}",
+                events=events,
+            )
         if item.get("type") == "event":
             events.append(item)
         elif item.get("type") == "result":
@@ -123,6 +132,11 @@ def _run_cli(args, code, want_scan=False):
             events=events,
         )
     if want_scan:
+        if scan is None:
+            raise TraceError(
+                "iroh CLI exited 0 without emitting a scan document.",
+                events=events,
+            )
         return events, result, scan
     return events, result
 

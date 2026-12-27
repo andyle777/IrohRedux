@@ -44,7 +44,11 @@ export function toVector(events, options) {
   for (let ii = 0; ii < events.length; ++ii) {
     if (events[ii].category) fired[events[ii].category] = true;
   }
-  let firedCount = Object.keys(fired).length;
+  let firedCount = 0;
+  let firedKeys = Object.keys(fired);
+  for (let ii = 0; ii < firedKeys.length; ++ii) {
+    if (reachableList.indexOf(firedKeys[ii]) !== -1) firedCount += 1;
+  }
   let coverage = reachableList.length > 0
     ? Math.round((firedCount / reachableList.length) * 10000) / 10000
     : 0;

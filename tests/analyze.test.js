@@ -496,3 +496,24 @@ test("coverage never defaults a missing reachable to total", () => {
   assert.equal(c.value, c.fired / c.reachable);
   assert.notEqual(c.value, c.fired / c.total);
 });
+
+// NVIDIA-upgrade programme (27 Dec 2026): analyze-family regressions.
+test("analyzeTrace does not mutate the caller's options.analyze", () => {
+  const analyze = {};
+  Iroh.analyzeTrace("let x = 1; x;", { analyze });
+  assert.deepEqual(analyze, {});
+});
+test("coverage never exceeds 1 for foreign-category events", () => {
+  const events = [];
+  const cats = ["THIS","UNARY","UPDATE","BINARY","LOGICAL","TERNARY","ASSIGN","ALLOC","MEMBER","LITERAL"];
+  for (let i = 0; i < cats.length; i++) events.push({ category: "NOPE" + i, hash: i + 1 });
+  const v = Iroh.toVector(events, { language: "cpp" });
+  assert.ok(v.features.coverage <= 1, "coverage " + v.features.coverage);
+  const a = Iroh.analyze(events, { language: "cpp" });
+  assert.ok(a.scores.coverage.value <= 1, "coverage " + a.scores.coverage.value);
+});
+test("module source fidelity counts blind spots, not a silent 1", () => {
+  const code = "export const x = 1;\nlet pair = [1, 2];\n[a, b] = pair;\n";
+  const a = Iroh.analyze([], { source: code });
+  assert.equal(a.scores.fidelity.blindSpotStatements, 1);
+});

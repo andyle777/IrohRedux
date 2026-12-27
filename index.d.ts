@@ -905,24 +905,24 @@ export interface IrohAPI {
   readonly METHOD: number;
   readonly IF: number;
   readonly SWITCH: number;
-  readonly FOR: number;
-  readonly WHILE: number;
-  readonly DO_WHILE: number;
   readonly TRY: number;
-  readonly THROW: number;
-  readonly RETURN: number;
   readonly BREAK: number;
   readonly CONTINUE: number;
   readonly PROGRAM: number;
   readonly LITERAL: number;
   readonly IDENTIFIER: number;
   readonly MEMBER: number;
-  readonly OBJECT: number;
-  readonly ARRAY: number;
-  readonly CLASS: number;
   readonly AWAIT: number;
+  readonly ALLOC: number;
+  readonly CATCH: number;
+  readonly FINALLY: number;
+  readonly ELSE: number;
+  readonly CASE: number;
+  readonly LOOP: number;
+  readonly BLOCK: number;
+  readonly SUPER: number;
 
-  /** The library version, e.g. "0.9.0". */
+  /** The library version, e.g. "1.1.1". */
   readonly VERSION: string;
 
   /** Instruction numbers, keyed by name (e.g. INSTR.FUNCTION_CALL). */
