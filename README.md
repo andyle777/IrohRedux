@@ -553,6 +553,33 @@ Every flag in `iroh --help`. All of them are documented in
   with the local CLI, posts the result back.
 - `-h` / `--help` — usage.
 
+## Scan diff (Dev Engine upgrade, 27 Dec 2026)
+
+`iroh scan-diff <before.json> <after.json>` compares two scan documents
+and computes — never narrates — whether the second scan improved or
+regressed on the first. Also exported as the `diffScans(before, after)`
+API (`src/scan-diff.js`, types in `index.d.ts`).
+
+- Finding identity is code + an evidence discriminator (hash, else name,
+  else sequence); findings pair as a multiset, in order. The diff reports
+  resolved, introduced, and persistent findings — persistent entries
+  carry an `evidenceDelta` for numeric evidence fields.
+- Verdict rule (fixed): score = 2·(resolvedWarnings − introducedWarnings)
+  + (resolvedInfos − introducedInfos). No movement → `unchanged`;
+  score > 0 → `improved`; score < 0 → `regressed`; score 0 with movement
+  → `mixed`. Exit code is 1 exactly when the verdict is `regressed`,
+  2 for usage errors, unreadable files, or inputs with no scan document.
+- Truncation honesty: if either scan hit the findings cap, the diff
+  carries `complete: false` with an explanatory note — a diff of capped
+  documents is never presented as full proof.
+- Suite at landing: 1,026 tests, 0 failed. Inspiration: the NVIDIA Dev
+  AI Toolkit's trace→eval discipline — a scan is evidence, a re-scan is
+  a comparison, and the comparison deserves a computed verdict.
+
+The repository also carries the binary memory catalog
+`memory/iroh-memory.sqlite3`, uploaded through the GitHub web UI (the
+snapshot push carries text only).
+
 ## JSON shapes
 
 Ask for JSON. Never parse console prose; it is for humans and will
