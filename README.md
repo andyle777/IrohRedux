@@ -4,9 +4,9 @@
 
 ## Status
 
-- **Declared complete by Andy on 25 December 2026.** Current head: `48080f1` on `master`.
+- **Declared complete by Andy on 25 December 2026.** Completion milestone: `48080f1`. The 27 December maintenance baseline is `3fd16889` on `master`: row 10 now requires a serve token on every bind, including loopback.
 - **Version 1.1.1** (patched in place; see the download section below).
-- **Test suite: 1,014 tests, 0 failures** at completion. (The per-language breakdown in the run section below totals 1,012 and predates the final Android tree-kill harness additions; the historical test counts in the changelog sections are dated snapshots and are left as written.)
+- **Test suite: 1,014 tests, 0 failures** at completion; the 27 December Dev Engine upgrade recorded **1,026 tests, 0 failures**. The [CI](https://github.com/andyle777/IrohRedux/actions/runs/52090790616) and [Security](https://github.com/andyle777/IrohRedux/actions/runs/52090790605) runs on `3fd16889` completed successfully. (The per-language breakdown in the run section below totals 1,012 and predates the final Android tree-kill harness additions; the historical test counts in the changelog sections are dated snapshots and are left as written.)
 - The Android app's single parseable `{"type":"listening",...}` stdout line is a fixed contract and is held byte-for-byte.
 
 ## Credits
