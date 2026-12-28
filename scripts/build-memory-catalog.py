@@ -78,6 +78,33 @@ def expected_metadata(package):
     }
 
 
+def _stale_diff(stored, expected):
+    """Per-path diff between the catalog's stored rows and the expected rows.
+
+    Returns (missing, unexpected, mismatched): paths expected but absent
+    from the catalog, paths present in the catalog but not expected, and
+    paths present in both whose stored row differs. Each list is sorted
+    so the report is deterministic.
+    """
+    missing = sorted(path for path in expected if path not in stored)
+    unexpected = sorted(path for path in stored if path not in expected)
+    mismatched = sorted(
+        path for path in expected
+        if path in stored and stored[path] != expected[path]
+    )
+    return missing, unexpected, mismatched
+
+
+def _stale_message(kind, stored, expected):
+    missing, unexpected, mismatched = _stale_diff(stored, expected)
+    return (
+        "catalog " + kind + " are stale: "
+        "missing=" + repr(missing) + ", "
+        "unexpected=" + repr(unexpected) + ", "
+        "mismatched=" + repr(mismatched)
+    )
+
+
 def check_database(database, package, documents, artifacts):
     if database.is_symlink() or not database.is_file():
         raise ValueError("catalog database is missing or not a regular file: " + str(database))
@@ -104,7 +131,9 @@ def check_database(database, package, documents, artifacts):
             for path, media_type, content, digest in documents
         }
         if stored_documents != expected_documents:
-            raise ValueError("catalog documents are stale")
+            raise ValueError(
+                _stale_message("documents", stored_documents, expected_documents)
+            )
         stored_artifacts = {
             row[0]: row[1:]
             for row in connection.execute(
@@ -116,7 +145,9 @@ def check_database(database, package, documents, artifacts):
             for path, content, digest in artifacts
         }
         if stored_artifacts != expected_artifacts:
-            raise ValueError("catalog JSON artifacts are stale")
+            raise ValueError(
+                _stale_message("JSON artifacts", stored_artifacts, expected_artifacts)
+            )
 
 
 def build_database(database, package, documents, artifacts):
