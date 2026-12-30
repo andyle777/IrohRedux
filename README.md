@@ -6,7 +6,7 @@
 
 - **Declared complete by Andy on 25 December 2026.** Completion milestone: `48080f1`. The 27 December maintenance baseline is `3fd16889` on `master`: row 10 now requires a serve token on every bind, including loopback.
 - **Version 1.1.1** (patched in place; see the download section below).
-- **Test suite: 1,014 tests, 0 failures** at completion; the 27 December Dev Engine upgrade recorded **1,026 tests, 0 failures**. The [CI](https://github.com/andyle777/IrohRedux/actions/runs/52090790616) and [Security](https://github.com/andyle777/IrohRedux/actions/runs/52090790605) runs on `3fd16889` completed successfully. **Re-verified 29 December 2026 at `a43c4619`: 1,036 tests (741 Node + 34 Python + 252 IrohScript + 9 C++), 0 failures.** The first pass of that run found the shipped memory catalog stale against its documents (1 failure, the `memory-catalog` check); the catalog was rebuilt with `scripts/build-memory-catalog.py` — the rebuilt database carries this README — and the full suite then passed clean on the re-run. (The per-language breakdown in the run section below totals 1,012 and predates the final Android tree-kill harness additions; the historical test counts in the changelog sections are dated snapshots and are left as written.)
+- **Test suite: 1,014 tests, 0 failures** at completion; the 27 December Dev Engine upgrade recorded **1,026 tests, 0 failures**. The [CI](https://github.com/andyle777/IrohRedux/actions/runs/52090790616) and [Security](https://github.com/andyle777/IrohRedux/actions/runs/52090790605) runs on `3fd16889` completed successfully. **Re-verified 29 December 2026 at `a43c4619`: 1,036 tests (741 Node + 34 Python + 252 IrohScript + 9 C++), 0 failures.** The first pass of that run found the shipped memory catalog stale against its documents (1 failure, the `memory-catalog` check); the catalog was rebuilt with `scripts/build-memory-catalog.py` — the rebuilt database carries this README — and the full suite then passed clean on the re-run. (The per-language breakdown in the run section below totals 1,012 and predates the final Android tree-kill harness additions; the historical test counts in the changelog sections are dated snapshots and are left as written.) **Follow-up, also 29 December 2026:** `check_database()` landed in `21ba3f96`, taking the suite to **1,038 tests, 0 failures**, and the rebuilt catalog database was uploaded in `396bd52` — the stale-catalog loose end is closed.
 - The Android app's single parseable `{"type":"listening",...}` stdout line is a fixed contract and is held byte-for-byte.
 
 ## Credits
@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D%203.9-3776AB.svg?style=flat-square" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=flat-square" alt="C++17" />
   <img src="https://img.shields.io/badge/TypeScript-types-3178C6.svg?style=flat-square" alt="TypeScript types included" />
-  <img src="https://img.shields.io/badge/tests-1014%20of%201014%20passing-brightgreen.svg?style=flat-square" alt="1014 of 1014 tests passing" />
+  <img src="https://img.shields.io/badge/tests-1038%20of%201038%20passing-brightgreen.svg?style=flat-square" alt="1038 of 1038 tests passing" />
 </p>
 
 <p align="center">
