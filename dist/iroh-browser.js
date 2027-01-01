@@ -14,7 +14,7 @@ var iroh = (function () {
       }
     }}
 
-  var version$1="1.1.1";
+  var version$1="1.2.0";
 
   // indent factor
   var INDENT_FACTOR = 1;
@@ -16539,7 +16539,14 @@ var iroh = (function () {
     hotLoopThreshold: 100,
     deepRecursionThreshold: 20,
     repeatSequenceMinOccurrences: 3,
-    oneSidedMinTests: 2,
+    // 5 since 1.2.0 (was 2): a branch seen one-sided only a handful of
+    // times is weak evidence of a dead arm — validation guards are
+    // designed to stay one-sided for valid input. The estate's
+    // hand-verified benign findings fired at 3 and 4 evaluations; 5 is
+    // the smallest default above them. One-sided arms at 5+ evaluations
+    // still fire (the count rides in the finding's evidence), and the
+    // old behaviour is one option away: { oneSidedMinTests: 2 }.
+    oneSidedMinTests: 5,
   };
 
   // Constructs the instrumenter never reports as events. Listed in
