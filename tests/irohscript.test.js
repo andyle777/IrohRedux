@@ -52,7 +52,11 @@ const IROH_ONE_SIDED =
   " RETURN \"small\"\n" +
   "END FUNCTION\n" +
   "LET a = Check(11)\n" +
-  "LET b = Check(12)\n";
+  "LET b = Check(12)\n" +
+  "LET c = Check(13)\n" +
+  "LET d = Check(14)\n" +
+  "LET e = Check(15)\n" +
+  "LET g = Check(16)\n";
 
 const IROH_DEEP =
   "FUNCTION Down(n)\n" +

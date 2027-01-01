@@ -152,14 +152,31 @@ def _emit(event, category, trigger, hash_, indent=None, **fields):
 # AST hooks (called from the instrumented program; defined here so their
 # frames carry this file's name and settrace ignores them)
 #
-# The hook names carry ONE leading underscore on purpose. The
-# instrumenter inserts calls to them as bare names into the target
-# program's AST; a ``__``-prefixed name textually inside a class
-# definition is name-mangled by CPython to ``_ClassName__iroh_*``,
-# which is not in the injected globals — so any assignment, if-test,
-# loop or except handler inside a class body or method (a
-# ctypes.Structure subclass is the canonical case) died with
-# NameError before this rename. Do not "tidy" them back to ``__``.
+# The instrumenter never inserts calls to these functions by bare name.
+# It inserts attribute calls on a single injected registry object
+# (``<registry>.assign(...)``, ``<registry>.loop_test(...)``, ...),
+# where <registry> is a name trace_code picks to be bound NOWHERE in
+# the target source (see _choose_registry_name). Two failure shapes
+# drove this, both the same hole — the hooks resolving through the
+# target's own namespaces:
+#
+# - v1.0.1 inserted bare ``__iroh_*`` names; CPython name-mangles a
+#   ``__``-prefixed identifier textually inside a class definition to
+#   ``_ClassName__iroh_*``, which is not in the injected globals — so
+#   any assignment, if-test, loop or except handler inside a class
+#   body or method (a ctypes.Structure subclass is the canonical
+#   case) died with NameError.
+# - The single-underscore bare names that replaced them could be
+#   SHADOWED by the target itself: a program binding ``_iroh_assign``
+#   (or ``_iroh_loop_test`` ...) at module level or in an executing
+#   class body replaced the hook — a non-callable binding crashed the
+#   traced program, a callable one silently swallowed events or, for
+#   loop_test, changed the program's own semantics.
+#
+# The registry object closes both: one injected name instead of five,
+# chosen absent from the target, reached by attribute (attribute
+# names are never name-mangled, and the registry name itself carries
+# a single leading underscore, which is never mangled either).
 # ---------------------------------------------------------------------------
 
 def _iroh_loop_test(hash_, value):
@@ -207,19 +224,81 @@ def _iroh_assign(hash_, name, value, op):
     return value
 
 
+class _HookRegistry:
+    """The five AST hooks under one object, injected into the target's
+    globals under a name the target does not use (see the AST-hooks
+    comment above). Attribute access is the point: the instrumented
+    code reaches the hooks as ``<registry>.assign`` etc., never by a
+    bare name the target could shadow or CPython could mangle."""
+
+    __slots__ = ("loop_test", "for_iter", "if_test", "catch", "assign")
+
+    def __init__(self):
+        self.loop_test = _iroh_loop_test
+        self.for_iter = _iroh_for_iter
+        self.if_test = _iroh_if_test
+        self.catch = _iroh_catch
+        self.assign = _iroh_assign
+
+
+_HOOKS = _HookRegistry()
+
+_REGISTRY_CANDIDATES = ("_iroh_hooks", "_iroh_hooks_1", "_iroh_hooks_2",
+                        "_iroh_hooks_3", "_iroh_hooks_4")
+
+
+def _choose_registry_name(tree):
+    """First registry candidate that appears NOWHERE in the target
+    source — not as a name (load or store), a def/class name, an
+    argument, an import alias or a global/nonlocal declaration. Any
+    occurrence at all disqualifies the candidate, so the injected
+    registry can neither shadow a target binding nor be shadowed by
+    one, at any scope."""
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)):
+            used.add(node.name)
+        elif isinstance(node, ast.arg):
+            used.add(node.arg)
+        elif isinstance(node, ast.alias):
+            used.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            used.update(node.names)
+    for candidate in _REGISTRY_CANDIDATES:
+        if candidate not in used:
+            return candidate
+    # Pathological: the target uses every candidate. Fall back to a
+    # suffixed name beyond the enumerated list rather than colliding.
+    index = len(_REGISTRY_CANDIDATES)
+    while ("_iroh_hooks_%d" % index) in used:
+        index += 1
+    return "_iroh_hooks_%d" % index
+
+
 class _Instrument(ast.NodeTransformer):
     """Wrap loop tests, if tests and except handlers with the hooks above."""
 
-    def __init__(self, filename):
+    def __init__(self, filename, registry_name):
         self.filename = filename
+        self.registry_name = registry_name
 
     def _hash(self, kind, node):
         return _hash(kind, self.filename, node.lineno)
 
+    def _hook(self, attr):
+        return ast.Attribute(
+            value=ast.Name(id=self.registry_name, ctx=ast.Load()),
+            attr=attr,
+            ctx=ast.Load(),
+        )
+
     def visit_While(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="_iroh_loop_test", ctx=ast.Load()),
+            func=self._hook("loop_test"),
             args=[ast.Constant(value=self._hash("loop", node)), node.test],
             keywords=[],
         )
@@ -228,7 +307,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_For(self, node):
         self.generic_visit(node)
         node.iter = ast.Call(
-            func=ast.Name(id="_iroh_for_iter", ctx=ast.Load()),
+            func=self._hook("for_iter"),
             args=[ast.Constant(value=self._hash("loop", node)), node.iter],
             keywords=[],
         )
@@ -237,7 +316,7 @@ class _Instrument(ast.NodeTransformer):
     def visit_If(self, node):
         self.generic_visit(node)
         node.test = ast.Call(
-            func=ast.Name(id="_iroh_if_test", ctx=ast.Load()),
+            func=self._hook("if_test"),
             args=[ast.Constant(value=self._hash("if", node)), node.test],
             keywords=[],
         )
@@ -247,7 +326,7 @@ class _Instrument(ast.NodeTransformer):
         self.generic_visit(node)
         hook = ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="_iroh_catch", ctx=ast.Load()),
+                func=self._hook("catch"),
                 args=[ast.Constant(value=self._hash("catch", node))],
                 keywords=[],
             )
@@ -263,7 +342,7 @@ class _Instrument(ast.NodeTransformer):
         # collide.
         return ast.Expr(
             value=ast.Call(
-                func=ast.Name(id="_iroh_assign", ctx=ast.Load()),
+                func=self._hook("assign"),
                 args=[
                     ast.Constant(value=_hash("assign:" + name + ":" + str(node.col_offset), self.filename, node.lineno)),
                     ast.Constant(value=name),
@@ -467,18 +546,15 @@ def trace_code(code, filename="<iroh>", events=None, argv=None):
     _out = _ListWriter(collected)
     try:
         tree = ast.parse(code, filename=filename)
-        tree = _Instrument(filename).visit(tree)
+        registry_name = _choose_registry_name(tree)
+        tree = _Instrument(filename, registry_name).visit(tree)
         ast.fix_missing_locations(tree)
         compiled = compile(tree, filename, "exec")
         globs = {
             "__name__": "__main__",
             "__file__": filename,
             "__builtins__": __builtins__,
-            "_iroh_loop_test": _iroh_loop_test,
-            "_iroh_for_iter": _iroh_for_iter,
-            "_iroh_if_test": _iroh_if_test,
-            "_iroh_catch": _iroh_catch,
-            "_iroh_assign": _iroh_assign,
+            registry_name: _HOOKS,
         }
         old_stdout = sys.stdout
         sys.stdout = sys.stderr

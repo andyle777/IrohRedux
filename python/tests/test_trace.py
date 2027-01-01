@@ -287,6 +287,122 @@ class TestTracer(unittest.TestCase):
         self.assertEqual(len(assigns), 1)
 
 
+class TestDunderAssignments(unittest.TestCase):
+    """Double-underscore (name-mangled) variables under the tracer —
+    the shape that made whole Cell-DNA modules (dispatcher.py et al.)
+    un-scannable in the field. The inserted assign hook reads the
+    target by its bare name; the compiler mangles that read exactly
+    as it mangles the original target, so the two stay consistent.
+    The ASSIGN event carries the RAW (unmangled) name as written."""
+
+    def test_dunder_assignments_in_methods_and_class_body(self):
+        events = _events_of(
+            "class Wallet:\n"
+            "    __stash = 7\n"
+            "    def __init__(self):\n"
+            "        __local = 1\n"
+            "        __local += 2\n"
+            "        self.total = __local\n"
+            "    def bump(self):\n"
+            "        __n: int = 40\n"
+            "        __n += 2\n"
+            "        return __n\n"
+            "\n"
+            "w = Wallet()\n"
+            "result = (w.total, w.bump(), Wallet._Wallet__stash)\n"
+        )
+        assigns = [e for e in events if e["event"] == "ASSIGN"]
+        by_name = {}
+        for a in assigns:
+            by_name.setdefault(a["name"], []).append(a)
+        # Class-level dunder, method-local dunder (plain + augmented),
+        # annotated dunder — all fire, all under the raw name.
+        self.assertEqual(by_name["__stash"][0]["value"], 7)
+        self.assertEqual([a["value"] for a in by_name["__local"]], [1, 3])
+        self.assertEqual([a["value"] for a in by_name["__n"]], [40, 42])
+        self.assertEqual(by_name["result"][0]["value"], [3, 42, 7])
+
+    def test_dunder_in_nested_class(self):
+        events = _events_of(
+            "class Outer:\n"
+            "    class Inner:\n"
+            "        __x = 5\n"
+            "    def read(self):\n"
+            "        return Outer.Inner._Inner__x\n"
+            "\n"
+            "v = Outer().read()\n"
+        )
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e.get("name") == "__x"]
+        self.assertEqual(len(assigns), 1)
+        self.assertEqual(assigns[0]["value"], 5)
+
+
+class TestHookNamespaceCollisions(unittest.TestCase):
+    """The hooks ride into the target as attribute calls on ONE
+    injected registry object whose name is chosen absent from the
+    target source. A target that binds the old bare hook names
+    (_iroh_assign, _iroh_loop_test, ...) — at module level or in an
+    executing class body — must not crash the trace, lose events, or
+    change the program's semantics. (Before the registry, a module-
+    level ``_iroh_assign = 12345`` killed the traced program with
+    TypeError at its first assignment, and a target-defined
+    ``_iroh_loop_test`` returning False silently stopped a while
+    loop from ever running.)"""
+
+    def test_module_level_assign_shadowing_does_not_crash(self):
+        events = _events_of(
+            "_iroh_assign = 12345\n"
+            "x = 1\n"
+            "x += 2\n"
+        )
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e.get("name") == "x"]
+        self.assertEqual([a["value"] for a in assigns], [1, 3])
+
+    def test_module_level_loop_test_shadowing_keeps_semantics(self):
+        events = _events_of(
+            "def _iroh_loop_test(hash_, value):\n"
+            "    return False\n"
+            "\n"
+            "i = 0\n"
+            "while i < 3:\n"
+            "    i += 1\n"
+        )
+        loop_tests = [e for e in events if e["event"] == "LOOP_TEST"]
+        # The real hook saw all 4 tests (3 true + the final false);
+        # the target's own _iroh_loop_test was never consulted.
+        self.assertEqual(len(loop_tests), 4)
+        self.assertEqual(sum(1 for e in loop_tests if e["value"] is True), 3)
+
+    def test_def_assign_shadowing_keeps_events(self):
+        events = _events_of(
+            "def _iroh_assign(*a, **k):\n"
+            "    return None\n"
+            "\n"
+            "y = 10\n"
+            "y = 20\n"
+        )
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e.get("name") == "y"]
+        self.assertEqual([a["value"] for a in assigns], [10, 20])
+
+    def test_class_body_shadowing_does_not_crash(self):
+        events = _events_of(
+            "class C:\n"
+            "    _iroh_assign = 999\n"
+            "    __x = 5\n"
+            "    def get(self):\n"
+            "        return C.__x\n"
+            "\n"
+            "v = C().get()\n"
+        )
+        assigns = [e for e in events
+                   if e["event"] == "ASSIGN" and e.get("name") == "__x"]
+        self.assertEqual(len(assigns), 1)
+        self.assertEqual(assigns[0]["value"], 5)
+
+
 class TestArgv(unittest.TestCase):
     """sys.argv: the tracer execs in-process, so it must hand the
     program its own vector. Before the argv parameter existed the

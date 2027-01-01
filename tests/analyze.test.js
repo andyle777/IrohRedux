@@ -100,17 +100,17 @@ test("REPEATED_SEQUENCE fires for a repeating call sequence and not for a single
 
 test("ONE_SIDED_BRANCH fires when one arm never runs, not when both do", () => {
   let one = analyzeCode(
-    "let s = 0; for (let i = 0; i < 3; i++) { if (i >= 0) { s += 1; } else { s -= 1; } } s;"
+    "let s = 0; for (let i = 0; i < 6; i++) { if (i >= 0) { s += 1; } else { s -= 1; } } s;"
   );
   let f = finding(one, "ONE_SIDED_BRANCH");
   assert.ok(f, "expected a ONE_SIDED_BRANCH finding");
   assert.equal(f.severity, "info");
-  assert.equal(f.evidence.trueCount, 3);
+  assert.equal(f.evidence.trueCount, 6);
   assert.equal(f.evidence.falseCount, 0);
-  assert.equal(f.evidence.tests, 3);
+  assert.equal(f.evidence.tests, 6);
   assert.equal(f.neuron, null);
 
-  // A single evaluation is below the default minimum (2 tests).
+  // A single evaluation is below the default minimum (5 tests).
   let single = analyzeCode("let x = 1; if (x > 0) { x = 2; } else { x = 3; } x;");
   assert.ok(!finding(single, "ONE_SIDED_BRANCH"));
 

@@ -121,9 +121,10 @@ test("live is deterministic: same events twice, same findings in the same order"
 });
 
 test("stream-end findings fire only at finish(), with a note saying so", () => {
-  // f is called exactly twice: the if is tested twice (one-sided), but
-  // the call sequence [f, f] occurs once, so nothing can fire mid-stream.
-  let out = Iroh.trace("for (let i = 0; i < 0; i++) {} function f(x){ if (x > 0) return 1; return 0; } f(1); f(2);");
+  // f is called exactly once, and its if is tested six times inside
+  // (one-sided, past the default oneSidedMinTests of 5); a single call
+  // means no call sequence repeats, so nothing can fire mid-stream.
+  let out = Iroh.trace("for (let i = 0; i < 0; i++) {} function f(x){ let s = 0; for (let i = 0; i < 6; i++) { if (x > 0) { s += 1; } else { s -= 1; } } return s; } f(1);");
   let { live, fired } = feedAll(out.events);
   // Neither finding can be decided mid-stream: no live firing yet.
   assert.deepEqual(fired, []);

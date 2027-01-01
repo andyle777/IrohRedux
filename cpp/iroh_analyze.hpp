@@ -549,7 +549,11 @@ var out = { ast: null, parseError: null };
 try {
   out.ast = acorn.parse(code, { ecmaVersion: "latest", allowHashBang: true });
 } catch (e) {
-  out.parseError = (e && e.message) || String(e);
+  try {
+    out.ast = acorn.parse(code, { ecmaVersion: "latest", allowHashBang: true, sourceType: "module" });
+  } catch (e2) {
+    out.parseError = (e2 && e2.message) || String(e2);
+  }
 }
 process.stdout.write(JSON.stringify(out, replacer) + "\n");
 )HELPER";
@@ -788,7 +792,7 @@ inline Json analyze(const Json& eventsIn, const Json& optionsIn,
   const double hotLoopThreshold = threshold("hotLoopThreshold", 100);
   const double deepRecursionThreshold = threshold("deepRecursionThreshold", 20);
   const double repeatMin = threshold("repeatSequenceMinOccurrences", 3);
-  const double oneSidedMin = threshold("oneSidedMinTests", 2);
+  const double oneSidedMin = threshold("oneSidedMinTests", 5);
 
   static const Json::Array kEmptyEvents;
   const Json::Array& events = eventsIn.is_array() ? eventsIn.as_array() : kEmptyEvents;

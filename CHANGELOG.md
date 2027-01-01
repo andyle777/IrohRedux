@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## 1.2.0 (2027-01-01)
+
+- Python tracer: the AST hooks now ride into the traced program as
+  attribute calls on ONE injected registry object, under a name
+  chosen to appear nowhere in the target source. The bare hook names
+  they replace could be shadowed by the target itself: a program
+  binding `_iroh_assign` at module level or in an executing class
+  body crashed the trace (TypeError at the first assignment), a
+  callable binding silently swallowed ASSIGN events, and a
+  target-defined `_iroh_loop_test` returning False silently stopped
+  a traced while loop from running. The registry closes that hole
+  the way the 1.1.x rename closed the name-mangling one, and keeps
+  it closed for class bodies: attribute names are never mangled and
+  the registry name carries a single leading underscore. Event
+  output is unchanged. Six new Python tests pin the collision cases
+  and the double-underscore (name-mangled) assignment shapes —
+  class-level, method-local, augmented and annotated — that made
+  whole modules un-scannable in the field. Python suite 34 -> 40.
+- Analyzer: `oneSidedMinTests` default 2 -> 5 (JS and the C++ port
+  in parity; the C++ oracle cases were regenerated from the JS
+  implementation). A branch seen one-sided only a handful of times
+  is weak evidence of a dead arm — validation guards are designed
+  to stay one-sided for valid input, and the estate's hand-verified
+  benign findings fired at 3 and 4 evaluations. One-sided arms at
+  5+ evaluations still fire, with the count in the evidence; the
+  previous behaviour remains available as
+  `analyze(events, { oneSidedMinTests: 2 })`. Stated plainly: this
+  removes the known-benign low-count class; one-sided noise in the
+  5–18 evaluation band remains, and is a trace-coverage matter, not
+  a threshold one. Three JS test fixtures were enlarged past the
+  new default (their subject is the finding, not the threshold);
+  the synthesiser compound-condition test pins the old threshold
+  explicitly through its analyze options.
+
 - Security (2026-12-27, scan row 10 closed): `iroh serve` now
   requires a token of at least 32 characters on every bind,
   loopback included. The requirement previously applied only

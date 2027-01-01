@@ -103,7 +103,11 @@ test("boolean combo (&&): both arms covered", () => {
 
 test("compound condition the solver cannot invert is reported uncovered, not faked", () => {
   let code = "function scaled(x) { if (x * 2 > 10) { return \"big\"; } return \"small\"; }";
-  let out = Iroh.synthesize(code, { entry: "scaled", seeds: [[1]] });
+  // oneSidedMinTests pinned to 2 for this test: the synthesis runs
+  // evaluate the branch only a handful of times, below the 1.2.0
+  // default of 5 — the test's subject is the synthesiser's target
+  // list, not the analyzer default.
+  let out = Iroh.synthesize(code, { entry: "scaled", seeds: [[1]], analyze: { oneSidedMinTests: 2 } });
   assert.equal(out.coverage.covered, 1, "only the false arm");
   assert.equal(out.coverage.total, 2);
   assert.equal(out.coverage.value, 0.5);

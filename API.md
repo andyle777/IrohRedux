@@ -104,7 +104,7 @@ iterations), `ZERO_ITERATION_LOOP` (a loop tested but never entered),
 `DEEP_RECURSION` (call depth at/above `deepRecursionThreshold`, default
 20), `REPEATED_SEQUENCE` (the same call sequence repeating at/above
 `repeatSequenceMinOccurrences`, default 3), `ONE_SIDED_BRANCH` (an if
-evaluated at least `oneSidedMinTests` times, default 2, always the same
+evaluated at least `oneSidedMinTests` times, default 5, always the same
 side), `THROWING_PATH` (exceptions caught during the trace — uncaught
 exceptions end the trace itself and are reported by the caller, since
 `trace()` throws with the events attached). The hotness findings
